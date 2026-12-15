@@ -30,7 +30,10 @@ app estimates distance from how big your hand looks:
 1. **Finger pose** comes from MediaPipe's 3D world landmarks, which are reliable.
 2. **Hand distance** comes from apparent palm size, which is roughly
    proportional to 1/distance. A quick, about 7-second calibration (hand near, then far)
-   maps that size onto the table's depth.
+   maps that size onto the table's depth. The size is measured tilt-proof: the
+   rigid palm points (wrist and knuckles) on screen are compared with the same
+   points in MediaPipe's metric 3D hand. A palm tipping away, or a fist closing,
+   shrinks both equally, so the hand no longer drifts back when you grab.
 3. **Smoothing** is stronger on depth, the noisiest axis.
 4. **The design hides the remaining error:**
    - a shallow tabletop;

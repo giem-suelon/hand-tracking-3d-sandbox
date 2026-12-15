@@ -1,4 +1,4 @@
-"""Depth from apparent hand size, with near/far calibration. Pure Python + NumPy."""
+"""Depth from apparent hand size (tilt-corrected), with near/far calibration. Pure Python + NumPy."""
 
 from __future__ import annotations
 
@@ -29,14 +29,47 @@ class Calibration:
             raise CalibrationError("need near_size > far_size > 0")
 
 
-def palm_size(frame: HandFrame) -> float:
-    """Larger of wrist->middle-MCP and index-MCP->pinky-MCP distance, in pixels."""
+# Rigid palm points: wrist and the four finger knuckles (MCPs). They do not
+# move relative to each other when the fingers curl.
+RIGID_PALM = (0, 5, 9, 13, 17)
+REF_PALM_LEN = 0.09  # m; reports the scale as "px of a 9 cm palm" (old units)
+_MIN_WORLD_SPREAD = 0.012  # m RMS; below this the 3D palm is too degenerate
+
+
+def _span_size(frame: HandFrame) -> float:
+    """Larger of wrist->middle-MCP and index-MCP->pinky-MCP distance, in pixels.
+    Shrinks when the palm tilts away from the camera."""
     w, h = frame.image_size
-    scale = np.array([w, h])
-    lm = frame.image_landmarks[:, :2] * scale
+    lm = frame.image_landmarks[:, :2] * np.array([w, h])
     a = float(np.linalg.norm(lm[9] - lm[0]))
     b = float(np.linalg.norm(lm[17] - lm[5]))
     return max(a, b)
+
+
+def palm_size(frame: HandFrame) -> float:
+    """Apparent palm size in pixels (bigger = closer to the camera).
+
+    Compares the rigid palm points on screen with the same points in
+    MediaPipe's metric 3D hand (world landmarks, which share the camera's
+    orientation): pixels per metre = RMS spread on screen / RMS spread of the
+    3D points seen from the camera. A tilted palm looks shorter in both, so
+    the ratio, and the depth, does not change; curling the fingers moves no
+    rigid point. Scaled to a 9 cm palm so the units match the old measure and
+    existing calibrations stay roughly valid. Falls back to the plain on-screen
+    span when the 3D points are missing or nearly collapsed.
+    """
+    w, h = frame.image_size
+    idx = list(RIGID_PALM)
+    img = np.asarray(frame.image_landmarks, dtype=float)[idx, :2] * np.array([w, h])
+    wld = np.asarray(frame.world_landmarks, dtype=float)[idx, :2]
+    if np.all(np.isfinite(img)) and np.all(np.isfinite(wld)):
+        img = img - img.mean(axis=0)
+        wld = wld - wld.mean(axis=0)
+        w_rms = math.sqrt(float(np.sum(wld * wld)) / len(idx))
+        i_rms = math.sqrt(float(np.sum(img * img)) / len(idx))
+        if w_rms >= _MIN_WORLD_SPREAD and i_rms > 0:
+            return i_rms / w_rms * REF_PALM_LEN
+    return _span_size(frame)
 
 
 def _checked_calibration(near: float, far: float) -> Calibration:

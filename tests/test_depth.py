@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -119,3 +121,61 @@ def test_save_calibration_creates_parent_dirs(tmp_path):
     p = str(tmp_path / "a" / "b" / "cal.json")
     save_calibration(p, CAL)
     assert load_calibration(p) == CAL
+
+
+# ---- tilt-proof palm size ---------------------------------------------------
+def _seen(world, px_per_m, size=(640, 480), centre=(0.5, 0.5)):
+    """A HandFrame of a hand whose metric 3D points are ``world`` (camera
+    orientation), seen by a weak-perspective camera at px_per_m."""
+    from handsandbox.types import HandFrame
+
+    w, h = size
+    img = np.zeros((21, 3))
+    img[:, 0] = world[:, 0] * px_per_m / w + centre[0]
+    img[:, 1] = world[:, 1] * px_per_m / h + centre[1]
+    return HandFrame(0.0, "Right", img, world, size)
+
+
+def _tilt(world, degrees):
+    """Rotate about the camera's x axis: the palm tips away from the camera."""
+    a = np.radians(degrees)
+    rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    return world @ rx.T
+
+
+def test_palm_size_ignores_tilt():
+    from handsandbox.depth import _span_size
+    from tools.make_demo_replay import hand_pose
+
+    k = 2000.0  # px per metre
+    flat = _seen(hand_pose(0.0, "Right"), k)
+    tipped = _seen(_tilt(hand_pose(0.0, "Right"), 45), k)
+    assert palm_size(tipped) == pytest.approx(palm_size(flat), rel=1e-6)
+    assert _span_size(tipped) < 0.95 * _span_size(flat)  # the old measure was fooled (~11%)
+
+
+def test_palm_size_ignores_finger_curl_with_wrist_flex():
+    from tools.make_demo_replay import hand_pose
+
+    k = 2000.0
+    open_hand = _seen(hand_pose(0.0, "Right"), k)
+    fist = _seen(_tilt(hand_pose(1.0, "Right"), 30), k)  # closing tips the palm too
+    assert palm_size(fist) == pytest.approx(palm_size(open_hand), rel=1e-6)
+
+
+def test_palm_size_still_tracks_distance():
+    from tools.make_demo_replay import hand_pose
+
+    world = hand_pose(0.3, "Right")
+    assert palm_size(_seen(world, 3000.0)) == pytest.approx(1.5 * palm_size(_seen(world, 2000.0)))
+
+
+def test_palm_size_falls_back_when_3d_points_collapse():
+    from handsandbox.depth import _span_size
+    from tools.make_demo_replay import hand_pose
+
+    f = _seen(hand_pose(0.0, "Right"), 2000.0)
+    f = dataclasses.replace(f, world_landmarks=np.zeros((21, 3)))  # degenerate 3D estimate
+    assert palm_size(f) == pytest.approx(_span_size(f))
+    f = dataclasses.replace(f, world_landmarks=np.full((21, 3), np.nan))
+    assert palm_size(f) == pytest.approx(_span_size(f))
