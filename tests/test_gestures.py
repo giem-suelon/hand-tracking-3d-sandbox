@@ -69,7 +69,7 @@ def test_dataset_roundtrip(tmp_path):
 
 
 def test_train_on_synthetic_data(tmp_path):
-    _write_sessions(tmp_path)
+    _write_sessions(tmp_path, per=100)
     out = tmp_path / "m" / "g.joblib"
     res = train(str(tmp_path), str(out))
     assert res["model"]["accuracy"] >= 0.9
@@ -147,5 +147,32 @@ def test_save_samples_length_mismatch(tmp_path):
 def test_loso_and_latency_with_three_sessions(tmp_path):
     _write_sessions(tmp_path, n_sessions=3, per=20)
     res = train(str(tmp_path), str(tmp_path / "g.joblib"))
-    assert res["loso"]["n_sessions"] == 3 and res["loso"]["mean"] >= 0.9
-    assert res["latency_ms"]["model"] > 0 and "refit" in res["note"]
+    assert res["loso"]["n_sessions"] == 3 and res["loso"]["model"]["mean"] >= 0.9
+    assert res["loso"]["rf"]["mean"] >= 0.9
+    assert res["model"]["latency_ms"] > 0 and res["rf"]["latency_ms"] > 0 and "refit" in res["note"]
+
+
+def test_train_rf_option_and_bad_kind(tmp_path):
+    _write_sessions(tmp_path, per=20)
+    res = train(str(tmp_path), str(tmp_path / "rf.joblib"), model="rf")
+    assert res["saved_model_kind"] == "rf"
+    assert isinstance(classifier.load_predictor(str(tmp_path / "rf.joblib")), classifier.TrainedClassifier)
+    with pytest.raises(ValueError):
+        train(str(tmp_path), str(tmp_path / "x.joblib"), model="svm")
+
+
+def test_live_model_predict_is_fast(tmp_path):
+    import time
+
+    _write_sessions(tmp_path, per=30)
+    train(str(tmp_path), str(tmp_path / "g.joblib"))
+    pred = classifier.load_predictor(str(tmp_path / "g.joblib"))
+    assert isinstance(pred, classifier.TrainedClassifier)
+    pose = make_pose("point")
+    pred.predict(pose, "Right")  # warm-up
+    t0 = time.perf_counter()
+    for _ in range(200):
+        pred.predict(pose, "Right")
+    ms = (time.perf_counter() - t0) / 200 * 1000
+    print(f"mean predict latency {ms:.3f} ms")
+    assert ms < 5.0

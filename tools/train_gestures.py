@@ -20,6 +20,7 @@ import numpy as np  # noqa: E402
 from sklearn.ensemble import RandomForestClassifier  # noqa: E402
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix  # noqa: E402
 from sklearn.model_selection import GroupShuffleSplit, LeaveOneGroupOut  # noqa: E402
+from sklearn.neural_network import MLPClassifier  # noqa: E402
 from sklearn.pipeline import make_pipeline  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
 
@@ -29,8 +30,23 @@ from handsandbox.gestures.features import extract_features  # noqa: E402
 from handsandbox.gestures.rules import rule_gesture  # noqa: E402
 
 
-def _make_model(seed: int):
-    return make_pipeline(StandardScaler(), RandomForestClassifier(n_estimators=200, random_state=seed))
+def _make_model(seed: int, kind: str = "mlp"):
+    if kind == "mlp":
+        clf = MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=500, early_stopping=True, random_state=seed)
+    elif kind == "rf":
+        clf = RandomForestClassifier(n_estimators=200, random_state=seed)
+    else:
+        raise ValueError(f"model must be 'mlp' or 'rf', got {kind!r}")
+    return make_pipeline(StandardScaler(), clf)
+
+
+def _latency_ms(fn, items, n: int = 200) -> float:
+    items = items[:n]
+    fn(items[0])  # warm-up
+    t0 = time.perf_counter()
+    for it in items:
+        fn(it)
+    return (time.perf_counter() - t0) / len(items) * 1000
 
 
 def _summary(y_true, y_pred) -> dict:
@@ -56,37 +72,32 @@ def _load(data_dir: str):
 
 def _evaluate(lms, y, hands, groups, X, seed: int) -> dict:
     train_idx, test_idx = next(GroupShuffleSplit(1, test_size=0.25, random_state=seed).split(X, y, groups))
-    model = _make_model(seed).fit(X[train_idx], y[train_idx])
-    model_pred = model.predict(X[test_idx])
-    rule_pred = np.array([rule_gesture(l) for l in lms[test_idx]])
-    # Per-sample latency of the full runtime path (features + predict_proba) and of the rules.
-    n_lat = min(len(test_idx), 200)
-    t0 = time.perf_counter()
-    for i in test_idx[:n_lat]:
-        model.predict_proba(extract_features(lms[i], hands[i])[None])
-    model_ms = (time.perf_counter() - t0) / n_lat * 1000
-    t0 = time.perf_counter()
-    for i in test_idx[:n_lat]:
-        rule_gesture(lms[i])
-    rule_ms = (time.perf_counter() - t0) / n_lat * 1000
+    y_test = y[test_idx]
     results = {
         "labels": list(GESTURES),
         "n_train": int(len(train_idx)),
         "n_test": int(len(test_idx)),
         "test_sessions": sorted(set(groups[test_idx].tolist())),
-        "model": _summary(y[test_idx], model_pred),
-        "rules": _summary(y[test_idx], rule_pred),
-        "latency_ms": {"model": float(model_ms), "rules": float(rule_ms)},
         "note": "Metrics are from held-out session(s); the saved model is refit on all sessions.",
     }
+    # "model" is the live MLP; "rf" is the RF-200 comparison.
+    for key, kind in (("model", "mlp"), ("rf", "rf")):
+        m = _make_model(seed, kind).fit(X[train_idx], y[train_idx])
+        results[key] = _summary(y_test, m.predict(X[test_idx]))
+        results[key]["latency_ms"] = _latency_ms(
+            lambda i: m.predict_proba(extract_features(lms[i], hands[i])[None]), list(test_idx))
+    rule_pred = np.array([rule_gesture(l) for l in lms[test_idx]])
+    results["rules"] = _summary(y_test, rule_pred)
+    results["rules"]["latency_ms"] = _latency_ms(lambda i: rule_gesture(lms[i]), list(test_idx))
     n_sessions = len(set(groups.tolist()))
     if n_sessions >= 3:
-        accs = []
-        for tr, te in LeaveOneGroupOut().split(X, y, groups):
-            m = _make_model(seed).fit(X[tr], y[tr])
-            accs.append(float(accuracy_score(y[te], m.predict(X[te]))))
-        results["loso"] = {"mean": float(np.mean(accs)), "std": float(np.std(accs)), "per_session": accs,
-                           "n_sessions": n_sessions}
+        results["loso"] = {"n_sessions": n_sessions}
+        for key, kind in (("model", "mlp"), ("rf", "rf")):
+            accs = []
+            for tr, te in LeaveOneGroupOut().split(X, y, groups):
+                m = _make_model(seed, kind).fit(X[tr], y[tr])
+                accs.append(float(accuracy_score(y[te], m.predict(X[te]))))
+            results["loso"][key] = {"mean": float(np.mean(accs)), "std": float(np.std(accs)), "per_session": accs}
     return results
 
 
@@ -96,20 +107,23 @@ def evaluate_split(data_dir: str, seed: int = 0) -> dict:
     return _evaluate(lms, y, hands, groups, X, seed)
 
 
-def train(data_dir: str, model_out: str, seed: int = 0) -> dict:
+def train(data_dir: str, model_out: str, seed: int = 0, model: str = "mlp") -> dict:
     """Evaluate on a held-out session split, then refit on ALL data and save the model.
 
     Reported metrics come from the held-out session(s) only; the saved model is a
-    different fit (all sessions). Returns the evaluation dict plus 'model_path'.
+    different fit (all sessions). `model` is "mlp" (live default) or "rf". Returns the evaluation dict plus 'model_path'.
     """
+    if model not in ("mlp", "rf"):
+        raise ValueError(f"model must be 'mlp' or 'rf', got {model!r}")
     lms, y, hands, groups, X = _load(data_dir)
     results = _evaluate(lms, y, hands, groups, X, seed)
-    final = _make_model(seed).fit(X, y)
+    final = _make_model(seed, model).fit(X, y)
     parent = os.path.dirname(model_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
     joblib.dump(final, model_out)
     results["model_path"] = model_out
+    results["saved_model_kind"] = model
     return results
 
 
@@ -118,11 +132,13 @@ def main() -> None:
     ap.add_argument("--data", default=os.path.join(ROOT, "data", "gestures"))
     ap.add_argument("--out", default=os.path.join(ROOT, GESTURE_MODEL_PATH))
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--model", choices=("mlp", "rf"), default="mlp")
     a = ap.parse_args()
-    res = train(a.data, a.out, a.seed)
-    print(f"model accuracy: {res['model']['accuracy']:.3f}   rule accuracy: {res['rules']['accuracy']:.3f}")
+    res = train(a.data, a.out, a.seed, a.model)
+    print(f"MLP accuracy: {res['model']['accuracy']:.3f}   RF {res['rf']['accuracy']:.3f}   rule accuracy: {res['rules']['accuracy']:.3f}")
     if "loso" in res:
-        print(f"leave-one-session-out accuracy: {res['loso']['mean']:.3f} +/- {res['loso']['std']:.3f}")
+        print(f"LOSO accuracy MLP {res['loso']['model']['mean']:.3f} +/- {res['loso']['model']['std']:.3f}, "
+              f"RF {res['loso']['rf']['mean']:.3f} +/- {res['loso']['rf']['std']:.3f}")
     print(res["note"])
     print(f"saved {res['model_path']}")
 
