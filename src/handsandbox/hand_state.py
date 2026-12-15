@@ -6,7 +6,15 @@ from collections import deque
 
 import numpy as np
 
-from handsandbox.config import HAND_SCALE, HAND_Y, JUMP_RESET, TABLE_X, TABLE_Z, VELOCITY_WINDOW
+from handsandbox.config import (
+    HAND_SCALE,
+    HAND_Y,
+    JUMP_RESET,
+    LOST_HOLD_SECONDS,
+    TABLE_X,
+    TABLE_Z,
+    VELOCITY_WINDOW,
+)
 from handsandbox.depth import Calibration, palm_size, size_to_depth
 from handsandbox.filters import OneEuroFilter
 from handsandbox.types import HandFrame, HandState
@@ -55,6 +63,10 @@ class _HandTrack:
         # with raw: the One Euro lag grows with speed, so raw-vs-filtered
         # would fake a jump during a fast throw.
         self.last_raw_xy: np.ndarray | None = None
+        # Last emitted state and when it was detected, for holding the hand
+        # over a short tracking dropout.
+        self.last_state: HandState | None = None
+        self.seen_t: float | None = None
 
 
 _OTHER = {"Left": "Right", "Right": "Left"}
@@ -68,11 +80,22 @@ class HandStateBuilder:
     detection keeps the TRACK's label, so a one-frame handedness flip from
     MediaPipe does not swap or restart hands. An unmatched detection starts a
     fresh track under its own label, or the other label if that is taken;
-    with both labels taken it is dropped. Tracks with no detection are deleted.
+    with both labels taken it is dropped.
+
+    A track with no detection is held over for ``hold`` seconds: its hand is
+    still reported (``lost_for`` > 0), drifting along its last velocity for at
+    most MAX_DRIFT seconds and keeping its gesture, then deleted. Detections
+    near it re-join it. Time for empty updates is estimated from the update
+    rate, since an empty result carries no timestamp.
     """
 
-    def __init__(self, calibration: Calibration, first_person: bool = False):
+    MAX_DRIFT = 0.15  # seconds of coasting along the last velocity
+
+    def __init__(self, calibration: Calibration, first_person: bool = False, hold: float = LOST_HOLD_SECONDS):
         self.calibration = calibration
+        self.hold = hold
+        self._clock: float | None = None  # time of the latest update
+        self._update_dt = 1 / 30  # estimated time between updates
         # Mirror view (False): moving a hand toward the webcam brings it toward
         # the viewer, like a mirror. First person (True): reaching toward the
         # screen reaches into the scene, so depth and the hand's own front-back
@@ -80,6 +103,22 @@ class HandStateBuilder:
         # from behind, i.e. through your own eyes).
         self.first_person = first_person
         self._tracks: dict[str, _HandTrack] = {}
+
+    def _tick(self, dets: list) -> float:
+        """Advance the builder clock: the newest detection time, or for an
+        update with no hands, one estimated update interval later."""
+        if dets:
+            now = max(f.timestamp for f, _ in dets)
+            if self._clock is not None:
+                d = now - self._clock
+                if 0.0 < d < 0.5:
+                    self._update_dt = 0.8 * self._update_dt + 0.2 * d
+        elif self._clock is not None:
+            now = self._clock + self._update_dt
+        else:
+            now = 0.0
+        self._clock = now
+        return now
 
     def _raw_palm(self, frame: HandFrame) -> np.ndarray:
         c = frame.image_landmarks[list(PALM_INDICES), :2].mean(axis=0)
@@ -136,6 +175,7 @@ class HandStateBuilder:
                 continue
             dets.append((frame, self._raw_palm(frame)))
 
+        now = self._tick(dets)
         out: dict[str, HandState] = {}
         tracks: dict[str, _HandTrack] = {}
         for label, frame, raw, matched in self._assign(dets):
@@ -162,6 +202,27 @@ class HandStateBuilder:
                 velocity=tr.vel.velocity(),
                 world_landmarks=world,
                 timestamp=t,
+            )
+            tr.last_state, tr.seen_t = out[label], t
+        for label, tr in self._tracks.items():
+            if label in tracks or tr.last_state is None or tr.seen_t is None:
+                continue
+            age = now - tr.seen_t
+            if age > self.hold:
+                continue  # gone for good: delete the track
+            tracks[label] = tr
+            last = tr.last_state
+            drift = last.velocity * min(age, self.MAX_DRIFT)
+            out[label] = HandState(
+                handedness=label,
+                palm_pos=last.palm_pos + drift,
+                joints=last.joints + drift,
+                velocity=last.velocity.copy(),
+                world_landmarks=last.world_landmarks,
+                gesture=last.gesture,
+                confidence=last.confidence,
+                timestamp=now,
+                lost_for=max(age, 1e-6),
             )
         self._tracks = tracks
         return out

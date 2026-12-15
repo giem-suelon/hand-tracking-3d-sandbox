@@ -24,7 +24,7 @@ from ursina import (
 )
 from ursina.shaders import lit_with_shadows_shader, unlit_shader
 
-from handsandbox.config import TABLE_X, TABLE_Z
+from handsandbox.config import LOST_HOLD_SECONDS, TABLE_X, TABLE_Z
 from handsandbox.physics import PhysicsWorld
 from handsandbox.types import HandState
 
@@ -94,6 +94,15 @@ class _HandView:
             for _ in BONES
         ]
         self.root.enabled = False
+        self._alpha = 1.0
+
+    def set_alpha(self, a: float) -> None:
+        a = round(float(a), 2)
+        if a == self._alpha:
+            return
+        self._alpha = a
+        for e in (*self.joints, *self.bones):
+            e.alpha = a
 
     def show(self, joints: np.ndarray) -> None:
         self.root.enabled = True
@@ -234,6 +243,9 @@ class SceneView:
             if hand is None:
                 view.hide()
             else:
+                # Held over a tracking dropout: fade from 70% towards 25%.
+                k = min(hand.lost_for / LOST_HOLD_SECONDS, 1.0) if hand.lost_for > 0 else None
+                view.set_alpha(1.0 if k is None else 0.7 - 0.45 * k)
                 view.show(np.asarray(hand.joints, dtype=float))
 
     def draw_shadows(self, hands: dict[str, HandState], world: PhysicsWorld) -> None:

@@ -34,6 +34,7 @@ class HandState:
     gesture: str = "open"
     confidence: float = 0.0
     timestamp: float = 0.0
+    lost_for: float = 0.0  # > 0: not detected for this many seconds; pose is held over
 
 
 @dataclass

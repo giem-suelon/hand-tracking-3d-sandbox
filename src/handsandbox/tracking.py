@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from handsandbox.config import MODEL_PATH
+from handsandbox.config import MODEL_PATH, TRACK_CONFIDENCE
 from handsandbox.types import CameraUnavailable, HandFrame
 
 __all__ = [
@@ -143,6 +143,9 @@ class HandTracker:
             base_options=BaseOptions(model_asset_path=self.model_path),
             running_mode=vision.RunningMode.VIDEO,
             num_hands=self.num_hands,
+            min_hand_detection_confidence=TRACK_CONFIDENCE,
+            min_hand_presence_confidence=TRACK_CONFIDENCE,
+            min_tracking_confidence=TRACK_CONFIDENCE,
         )
         return vision.HandLandmarker.create_from_options(options)
 

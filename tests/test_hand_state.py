@@ -39,7 +39,7 @@ def test_top_of_image_is_high():
 
 
 def test_hand_missing_resets_state():
-    b = HandStateBuilder(CAL)
+    b = HandStateBuilder(CAL, hold=0.0)  # no hold-over: deleted on the first miss
     for i in range(10):
         b.update([make_frame(0.30 + 0.002 * i, 0.5, t=i / 30)])
     assert b.update([]) == {}
@@ -219,3 +219,41 @@ def test_first_person_reverses_depth_and_hand_shape():
     rel_f = fp.joints - fp.palm_pos
     assert np.allclose(rel_m[:, :2], rel_f[:, :2])
     assert np.allclose(rel_m[:, 2], -rel_f[:, 2])
+
+
+def test_lost_hand_is_held_over_then_deleted():
+    b = HandStateBuilder(CAL, hold=0.4)
+    for i in range(10):  # moving right at 0.06 image-widths/s
+        last = b.update([make_frame(0.30 + 0.002 * i, 0.5, t=i / 30)])["Right"]
+    last.gesture = "grab"  # the app writes the gesture onto the returned state
+    held = b.update([])["Right"]
+    assert held.lost_for > 0
+    assert held.gesture == "grab"
+    assert held.palm_pos[0] > last.palm_pos[0]  # drifts the way it moved
+    kept = 1
+    while b.update([]):
+        kept += 1
+        assert kept < 30
+    assert 11 <= kept <= 13  # ~0.4 s of updates at the 30 Hz update rate
+
+
+def test_held_over_hand_rejoins_its_track():
+    b = HandStateBuilder(CAL, hold=0.4)
+    for i in range(10):
+        b.update([make_frame(0.30, 0.5, t=i / 30)])
+    b.update([])
+    b.update([])
+    back = b.update([make_frame(0.30, 0.5, t=12 / 30)])["Right"]
+    assert back.lost_for == 0.0
+    assert np.allclose(back.velocity, 0, atol=0.05)  # same filters: no fresh-track jump
+
+
+def test_held_over_drift_is_capped():
+    b = HandStateBuilder(CAL, hold=5.0)
+    for i in range(10):
+        b.update([make_frame(0.30 + 0.01 * i, 0.5, t=i / 30)])
+    first = b.update([])["Right"]
+    for _ in range(60):
+        late = b.update([])["Right"]
+    moved = np.linalg.norm(late.palm_pos - first.palm_pos)
+    assert moved <= np.linalg.norm(first.velocity) * HandStateBuilder.MAX_DRIFT + 1e-9

@@ -263,6 +263,8 @@ class Sandbox:
     def _process(self, frames: list[HandFrame]) -> None:
         hands = self.builder.update(frames)
         for hand in hands.values():
+            if hand.lost_for > 0:
+                continue  # held over: keeps the gesture it had when last seen
             label, conf = self.predictor.predict(hand.world_landmarks, hand.handedness)
             hand.gesture, hand.confidence = label, float(conf)
         self._apply(hands, self.grab.update(hands, self.world.objects()))

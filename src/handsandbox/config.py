@@ -13,6 +13,13 @@ REACH_Z = 0.15
 HOLD_FRAMES = 3
 LOST_GRACE_FRAMES = 3  # consecutive missing updates before a lost hand drops its object
 JUMP_RESET = 0.25
+# MediaPipe gives up on a hand below these confidences (its default is 0.5).
+# Lower keeps awkward angles (flat or edge-on hands) tracked longer; too low
+# lets hand-shaped clutter become a "hand".
+TRACK_CONFIDENCE = 0.3
+# A hand that tracking loses stays on screen this long (drifting the way it
+# moved, fading), so short dropouts are invisible and do not drop objects.
+LOST_HOLD_SECONDS = 0.4
 VELOCITY_WINDOW = 0.1
 PHYSICS_DT = 1 / 120
 

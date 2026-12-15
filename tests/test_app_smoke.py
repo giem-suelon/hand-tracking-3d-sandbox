@@ -252,10 +252,23 @@ def test_lost_hand_keeps_object_and_palm_during_grace(sandbox):
     assert sb.grabs == 1 and sb.grab.holding().get("Left") is not None
     ids = _IdSource()
     sb.source = ids
-    for k in range(1, LOST_GRACE_FRAMES):
+    # 1) hold-over: the hand is still shown (faded) and keeps the object
+    held_updates = 0
+    while True:
         ids.push([])
         sb.tick(1 / 30)
         sb.tick(1 / 30)  # same frame_id again: not a new update
+        if "Left" not in sb.hands:
+            break
+        held_updates += 1
+        assert sb.hands["Left"].lost_for > 0
+        assert sb.releases == 0 and sb.world._held
+        assert held_updates < 30
+    assert held_updates >= 10  # ~0.4 s at 30 updates/s
+    # 2) then GrabController's own grace period before the drop
+    for k in range(2, LOST_GRACE_FRAMES):
+        ids.push([])
+        sb.tick(1 / 30)
         assert sb.releases == 0, k
         assert "Left" in sb.world._palms and sb.world._held
     ids.push([])
