@@ -70,22 +70,42 @@ def effect(signal: np.ndarray, curl01: np.ndarray, t: np.ndarray) -> tuple[float
     return float(coef[1]), r
 
 
+def _unclamped_depth(size: float, cal: Calibration) -> float:
+    """size_to_depth without the clamp to the table, in scene metres."""
+    from handsandbox.config import TABLE_Z
+
+    inv_near, inv_far = 1.0 / cal.near_size, 1.0 / cal.far_size
+    t = (1.0 / size - inv_near) / (inv_far - inv_near)
+    return TABLE_Z[0] + t * (TABLE_Z[1] - TABLE_Z[0])
+
+
 def analyze(path: str, first_person: bool = True) -> dict:
     frames = load_session(path)
     cal = load_calibration(CALIBRATION_PATH) or Calibration(*DEFAULT_CALIBRATION)
-    builder = HandStateBuilder(cal, first_person)
+    # The hand being tested is the label whose finger bend varies most (the
+    # other hand may be resting in view).
+    bends: dict[str, list[float]] = {}
+    for hands in frames:
+        for h in hands:
+            bends.setdefault(h.handedness, []).append(curl_of(h.world_landmarks))
+    if not bends:
+        raise SystemExit("No hands in this recording.")
+    label = max(bends, key=lambda k: float(np.std(bends[k])) if len(bends[k]) > 5 else -1.0)
+    builder = HandStateBuilder(cal, first_person)  # fed all hands, like the app
     rows = []
     for hands in frames:
-        if not hands:
-            builder.update([])
+        out = builder.update(hands)
+        hand = next((h for h in hands if h.handedness == label), None)
+        if hand is None:
             continue
-        hand = max(hands, key=palm_size)  # the main hand
-        out = builder.update([hand])
-        state = next((s for s in out.values() if s.lost_for == 0), None)
+        state = out.get(label)
+        if state is not None and state.lost_for > 0:
+            state = None
         w, h = hand.image_size
         img = hand.image_landmarks[:, :2] * np.array([w, h])
         wld = hand.world_landmarks[list(RIGID_PALM), :2]
         wld = wld - wld.mean(axis=0)
+        size = palm_size(hand)
         rows.append(
             dict(
                 t=hand.timestamp,
@@ -93,7 +113,8 @@ def analyze(path: str, first_person: bool = True) -> dict:
                 x=state.palm_pos[0] if state is not None else np.nan,
                 y=state.palm_pos[1] if state is not None else np.nan,
                 z=state.palm_pos[2] if state is not None else np.nan,
-                size=palm_size(hand),
+                z_free=_unclamped_depth(size, cal),
+                size=size,
                 span=_span_size(hand),
                 world_rms=float(np.sqrt(np.mean(np.sum(wld * wld, axis=1)))) * 100.0,  # cm
                 centre_u=img[list(RIGID_PALM), 0].mean(),
@@ -103,27 +124,42 @@ def analyze(path: str, first_person: bool = True) -> dict:
             )
         )
     if len(rows) < 20:
-        raise SystemExit(f"Only {len(rows)} frames with a hand: record a longer clip.")
+        raise SystemExit(f"Only {len(rows)} frames with the {label} hand: record a longer clip.")
     data = {k: np.array([r[k] for r in rows], dtype=float) for k in rows[0]}
     data["t"] -= data["t"][0]
     lo, hi = np.percentile(data["curl"], [5, 95])
     data["curl01"] = np.clip((data["curl"] - lo) / max(hi - lo, 1e-6), 0, 1)
     data["curl_range"] = (lo, hi)
     data["calibration"] = cal
+    data["label"] = label
+    data["others"] = sorted(k for k in bends if k != label)
     return data
 
 
 def report(d: dict) -> list[str]:
     c, t = d["curl01"], d["t"]
     lo, hi = d["curl_range"]
+    from handsandbox.config import TABLE_Z
+
     lines = [
+        f"Tested hand: {d['label']}" + (f" (also in view, ignored: {', '.join(d['others'])})" if d["others"] else ""),
         f"{len(t)} frames over {t[-1]:.1f} s; finger bend {lo:.0f} deg (open) -> {hi:.0f} deg (closed)",
-        "",
-        "How far the 3D hand moves from open to closed (arm drift removed):",
     ]
+    z = d["z"][np.isfinite(d["z"])]
+    pinned = float(np.mean((z <= TABLE_Z[0] + 1e-3) | (z >= TABLE_Z[1] - 1e-3))) if len(z) else 0.0
+    if pinned > 0.2:
+        cal = d["calibration"]
+        lines.append(
+            f"WARNING: depth was pinned at the table edge in {pinned:.0%} of frames (palm "
+            f"{np.nanmedian(d['size']):.0f} px vs calibrated near {cal.near_size:.0f} / far {cal.far_size:.0f} px). "
+            "Recalibrate (C in the app) or record at your usual distance."
+        )
+    lines += ["", "How far the 3D hand moves from open to closed (arm drift removed):"]
     for axis, name in (("x", "sideways   "), ("y", "up/down    "), ("z", "fwd/back   ")):
         cm, r = effect(d[axis], c, t)
         lines.append(f"  {name} {cm * 100:+6.1f} cm   (correlation with closing {r:+.2f})")
+    cm, r = effect(d["z_free"], c, t)
+    lines.append(f"  fwd/back if not pinned at the edge {cm * 100:+6.1f} cm   (correlation {r:+.2f})")
     lines += ["", "Raw causes (open -> closed):"]
     for key, label, unit in (
         ("size", "palm size used for depth (new)", "px"),
