@@ -1,7 +1,125 @@
 # Hand-Tracking 3D Sandbox
 
-Track your hands with a regular webcam and use 3D on-screen hands to pick up,
-stack and throw objects. Python · MediaPipe · Ursina · Bullet physics · a
-gesture classifier trained on your own data.
+Use your hands, with nothing but a regular laptop webcam, to pick up,
+stack and throw objects in a 3D physics sandbox.
 
-🚧 Work in progress — see `docs/superpowers/specs/` for the design.
+<!-- Record a 10–20 s clip of the app window and save it as docs/demo.gif -->
+![demo](docs/demo.gif)
+
+**Stack:** Python 3.11 · MediaPipe Hand Landmarker · OpenCV · Ursina (Panda3D) ·
+Bullet physics · scikit-learn gesture classifier trained on my own recordings.
+
+## How it works
+
+```
+Webcam (OpenCV, own thread, mirrored)
+  → MediaPipe Hand Landmarker      21 joints per hand, image + 3D "world" coords
+  → Depth from hand size           apparent palm size → distance (calibrated)
+  → One Euro smoothing             removes jitter without adding lag
+  → Hand state                     scene position, 3D finger pose, velocity
+  → Gesture classifier             open / grab / pinch / point (my trained MLP)
+  → Interaction                    reach highlight, grab with hysteresis, throw
+  → Bullet physics → Ursina render hands, objects, shadows, HUD
+```
+
+### The hard part: depth from one webcam
+
+A single camera measures left/right and up/down well, but not distance. The
+app estimates distance from how big your hand looks:
+
+1. **Finger pose** comes from MediaPipe's 3D world landmarks, which are reliable.
+2. **Hand distance** comes from apparent palm size, which is roughly
+   proportional to 1/distance. A 4-second calibration (hand near, then far)
+   maps that size onto the table's depth.
+3. **Smoothing** is stronger on depth, the noisiest axis.
+4. **The design hides the remaining error:**
+   - a shallow tabletop;
+   - shadows under hands and objects;
+   - the object in reach lights up;
+   - grabbing is more forgiving in depth than sideways.
+
+### The ML part: a gesture classifier trained on my own data
+
+| Step | What happens |
+|---|---|
+| Record | `tools/record_gestures.py`: labelled landmark samples (numbers only, no images), one file per session |
+| Features | Landmarks normalised for position, rotation, size and left/right; plus 15 finger flexion angles and the pinch distance (79 features) |
+| Train | `tools/train_gestures.py`: StandardScaler + MLP, test split **by session** so the score isn't inflated by near-duplicate frames |
+| Compare | `tools/evaluate_gestures.py`: MLP vs a 200-tree random forest vs a hand-written rule baseline, on the same held-out session, plus leave-one-session-out accuracy and per-prediction latency |
+| Use | The app loads the model; if it is missing or incompatible it falls back to the rules automatically |
+
+**Why an MLP, not a random forest:** on this laptop a 200-tree forest took
+about 15–30 ms per prediction, which by itself blows a 30 FPS frame budget
+(33 ms). The MLP takes about 1 ms.
+
+**Results:** _run the evaluation (below) and paste `reports/gestures.md`
+here, with `reports/confusion.png`._
+
+## Install (Windows, Python 3.11)
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements-lock.txt
+.venv\Scripts\python -m pip install -e .
+.venv\Scripts\python tools\download_model.py
+```
+
+## Run
+
+```powershell
+.venv\Scripts\python -m handsandbox
+```
+
+The first run shows the depth calibration. Hold your open hand close to the
+camera, then as far back as is comfortable.
+
+| Key / gesture | Action |
+|---|---|
+| Close hand or pinch near a lit-up object | grab |
+| Open hand | release; swing first to throw |
+| R | reset the scene |
+| C | recalibrate depth |
+| Esc | quit |
+
+Options:
+- `--camera N` picks another webcam.
+- `--recalibrate` runs the calibration again.
+- `--replay FILE.npz` plays a recorded session instead of the camera.
+
+## Train your own gestures
+
+```powershell
+.venv\Scripts\python tools\record_gestures.py    # 1-4 pick label, Space start/stop, Q quit
+.venv\Scripts\python tools\train_gestures.py
+.venv\Scripts\python tools\evaluate_gestures.py  # writes reports\gestures.md + confusion.png
+```
+
+Record at least 3 sessions (different lighting or positions), each with about
+200 samples per gesture.
+
+## Check that everything works
+
+```powershell
+.venv\Scripts\python tools\check_all.py
+```
+
+This runs the full test suite, a scan for accidentally committed secrets, and
+a replay smoke test of the real app. Run `tools\make_demo_replay.py` once to
+create a synthetic recording for the smoke test.
+
+## Performance
+
+| Measure | Result |
+|---|---|
+| Synthetic replay | about 57 FPS render, 1 ms per gesture prediction |
+| Live webcam on my laptop | _run `tools\spike_fps.py` and fill in_ |
+
+## Privacy
+
+No webcam images or video are ever saved; recordings are landmark numbers only.
+No API keys are needed. A git hook blocks any commit that looks like it
+contains a secret.
+
+## License
+
+MIT
