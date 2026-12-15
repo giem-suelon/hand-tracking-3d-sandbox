@@ -31,3 +31,8 @@ recordings/
 .superpowers/
 .claude-flow/
 .swarm/
+
+# Build artifacts
+*.egg-info/
+build/
+dist/
