@@ -42,6 +42,19 @@ def finger_bend(world: np.ndarray) -> float:
     return total / 12.0
 
 
+def hand_rotation(joints: np.ndarray) -> np.ndarray:
+    """3x3 rotation of the palm (columns: across the knuckles, wrist ->
+    middle knuckle, palm normal). Uses only rigid palm points, so opening or
+    closing the fingers does not turn it."""
+    j = np.asarray(joints, dtype=float)
+    x = j[17] - j[5]
+    y = j[9] - j[0]
+    x = x / (np.linalg.norm(x) + 1e-12)
+    y = y - x * float(np.dot(x, y))
+    y = y / (np.linalg.norm(y) + 1e-12)
+    return np.column_stack([x, y, np.cross(x, y)])
+
+
 def palm_normal(world: np.ndarray) -> np.ndarray:
     """Unit vector the palm faces (from the wrist and index/pinky knuckles)."""
     n = np.cross(world[5] - world[0], world[17] - world[0])

@@ -27,8 +27,9 @@ from handsandbox.depth import (
     save_calibration,
 )
 from handsandbox.gestures.classifier import RuleClassifier, TrainedClassifier, load_predictor
-from handsandbox.hand_state import HandStateBuilder
+from handsandbox.hand_state import HandStateBuilder, hand_rotation
 from handsandbox.interaction import GrabController
+from handsandbox.settings import SettingsMenu
 from handsandbox.preview import draw_preview
 from handsandbox.tracking import HandTracker, ReplaySource
 from handsandbox.types import CameraUnavailable, Grab, HandFrame, HandState, Release
@@ -186,19 +187,48 @@ class Sandbox:
         self._tracker_error: str | None = None
         self.best_stack = 0
         self.show_camera = True  # V toggles the camera preview
+        self.show_stats = False
         self._preview_id: object = None
+        self.menu = SettingsMenu(config.SETTINGS_PATH if can_calibrate else None)
+        self.menu.load()
 
     # ---- input ---------------------------------------------------------
+    # Keys that may also arrive while the menu is open, by name.
+    MENU_KEYS = {"up arrow": "up", "w": "up", "down arrow": "down", "s": "down",
+                 "left arrow": "left", "a": "left", "right arrow": "right", "d": "right",
+                 "enter": "enter", "space": "enter"}
+
+    def _state(self) -> dict:
+        return {"show_camera": self.show_camera, "first_person": self.first_person,
+                "show_stats": self.show_stats}
+
     def on_key(self, key: str) -> None:
         if key == "escape":
-            self.quit_requested = True
-        elif key == "r":
+            self.menu.open = not self.menu.open
+            self.menu.index = 0
+            return
+        if self.menu.open:
+            action = self.MENU_KEYS.get(key)
+            if action == "up":
+                self.menu.move(-1)
+            elif action == "down":
+                self.menu.move(1)
+            elif action in ("left", "right"):
+                self.menu_change(self.menu.index, -1 if action == "left" else 1)
+            elif action == "enter":
+                self.menu_change(self.menu.index, 1)
+            elif key == "q":
+                self.quit_requested = True
+            return
+        if self.calib_screen is not None and key != "tab":
+            return  # calibration first: nothing else until it is done (Esc: menu)
+        if key == "r":
             self.world.reset()  # clears held objects; palms stay
             self.grab = GrabController()
         elif key == "f":
             self.set_first_person(not self.first_person)
         elif key == "tab":
-            self.view.toggle_stats()
+            self.show_stats = not self.show_stats
         elif key == "h":
             self.view.show_hints()
         elif key == "v":
@@ -209,6 +239,36 @@ class Sandbox:
                 self.start_calibration()
             else:
                 self.flash("Calibration needs the webcam (not available in replay).")
+
+    def menu_change(self, index: int, direction: int = 1) -> None:
+        """Activate / step item ``index`` (keyboard or a mouse click)."""
+        self.menu.index = index
+        item = self.menu.items[index]
+        if item.kind == "number":
+            self.menu.adjust(item, direction)
+        elif item.kind == "toggle" and hasattr(config, item.key):
+            self.menu.toggle_config(item)
+        elif item.key == "show_camera":
+            self.show_camera = not self.show_camera
+            self._preview_id = None
+        elif item.key == "first_person":
+            self.set_first_person(not self.first_person)
+        elif item.key == "show_stats":
+            self.show_stats = not self.show_stats
+        elif item.key == "recalibrate":
+            self.menu.open = False
+            if self.can_calibrate:
+                self.start_calibration()
+            else:
+                self.flash("Calibration needs the webcam (not available in replay).")
+        elif item.key == "reset":
+            self.menu.open = False
+            self.world.reset()
+            self.grab = GrabController()
+        elif item.key == "resume":
+            self.menu.open = False
+        elif item.key == "quit":
+            self.quit_requested = True
 
     def set_first_person(self, on: bool) -> None:
         """Switch camera view. Depth runs the other way in first person, so
@@ -256,11 +316,14 @@ class Sandbox:
                     self.flash("Calibration saved.")
                 except OSError as exc:
                     self.flash(f"Could not save calibration ({exc}); using it for this session only.")
+        elif self.menu.open:
+            pass  # paused: hands and blocks freeze while adjusting settings
         elif self._is_new(frames):
             self._process(frames)
             self._note_capture(frames)
 
-        self.world.step(dt)
+        if not self.menu.open:
+            self.world.step(dt)
         self._render(raw_dt)
 
     def _is_new(self, frames: list[HandFrame]) -> bool:
@@ -319,7 +382,7 @@ class Sandbox:
         its palm (and its held object) while GrabController still tracks it in
         the lost-hand grace period."""
         for name, hand in hands.items():
-            self.world.set_palm(name, hand.palm_pos)
+            self.world.set_palm(name, hand.palm_pos, hand_rotation(hand.joints))
             self._palms.add(name)
         for ev in events:
             if isinstance(ev, Grab):
@@ -392,6 +455,8 @@ class Sandbox:
             view.show_message(None)
         else:
             view.show_message(self._flash)
+        view.set_stats_visible(self.show_stats)
+        view.show_menu(self.menu, self._state(), self.menu_change)
         view.update_ui(raw_dt)
 
         self._hud_timer -= raw_dt
@@ -418,11 +483,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--camera", type=int, default=0, metavar="N", help="webcam index (default 0)")
     p.add_argument("--recalibrate", action="store_true", help=argparse.SUPPRESS)  # calibration always runs now
     p.add_argument(
-        "--skip-calibration",
-        action="store_true",
-        help="reuse the saved calibration instead of calibrating at launch (development)",
-    )
-    p.add_argument(
         "--smoke",
         type=float,
         metavar="SECONDS",
@@ -444,10 +504,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def choose_calibration(args: argparse.Namespace) -> Calibration | None:
     """Calibration to start with; None means: run the calibration screen.
 
-    With the webcam, calibration runs on every launch: lighting, seating
-    distance and camera angle change between sessions, and depth depends on
-    all of them. ``--skip-calibration`` reuses the saved one (development).
-    Replays and smoke runs cannot calibrate and use the saved/default one.
+    With the webcam, calibration runs on every launch and cannot be skipped:
+    lighting, seating distance and camera angle change between sessions, and
+    depth depends on all of them. Replays and smoke runs have no live camera
+    to calibrate with and use the saved/default one.
     """
     replay = args.replay is not None
     if replay and args.recalibrate:
@@ -455,12 +515,7 @@ def choose_calibration(args: argparse.Namespace) -> Calibration | None:
     if args.default_calibration:
         return Calibration(*DEFAULT_CALIBRATION)
     if not (replay or args.smoke is not None):
-        if not args.skip_calibration:
-            return None
-        saved = load_calibration(config.CALIBRATION_PATH)
-        if saved is None:
-            print("Note: no saved calibration yet; calibrating now.")
-        return saved
+        return None
     return load_calibration(config.CALIBRATION_PATH) or Calibration(*DEFAULT_CALIBRATION)
 
 

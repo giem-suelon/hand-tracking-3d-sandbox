@@ -308,3 +308,15 @@ def test_clutch_offset_fades_back_to_the_measured_depth():
     z = states[-1].palm_pos[2]
     measured = _run(_clip([-0.08] * 30, [1.0] * 30))[-1].palm_pos[2]
     assert abs(z - measured) < 0.01  # after ~4 time constants the offset is gone
+
+
+
+def test_hand_rotation_is_a_rotation_and_ignores_finger_curl():
+    from handsandbox.hand_state import hand_rotation
+    rng = np.random.default_rng(1)
+    j = rng.normal(size=(21, 3)) * 0.05
+    r = hand_rotation(j)
+    assert np.allclose(r.T @ r, np.eye(3), atol=1e-9) and np.isclose(np.linalg.det(r), 1.0)
+    curled = j.copy()
+    curled[[6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19, 20]] += 0.03  # fingertips move
+    assert np.allclose(hand_rotation(curled), r)

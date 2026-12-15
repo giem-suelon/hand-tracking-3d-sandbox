@@ -6,13 +6,12 @@ import math
 
 import numpy as np
 
+from handsandbox import config
 from handsandbox.config import (
     GRAB_GESTURES,
     HOLD_FRAMES,
     LOST_GRACE_FRAMES,
-    REACH_XY,
     REACH_Z,
-    THROW_GAIN,
 )
 from handsandbox.types import Grab, HandState, ObjectInfo, Release
 
@@ -21,7 +20,7 @@ __all__ = ["Grab", "GrabController", "HandState", "ObjectInfo", "Release", "sele
 
 def _ellipsoid_dist(palm_pos: np.ndarray, o: ObjectInfo) -> float:
     d = np.asarray(o.pos, dtype=float) - np.asarray(palm_pos, dtype=float)
-    rxy = REACH_XY + o.radius
+    rxy = config.REACH_XY + o.radius  # read live: adjustable in Settings
     rz = REACH_Z + o.radius
     return math.sqrt((d[0] / rxy) ** 2 + (d[1] / rxy) ** 2 + (d[2] / rz) ** 2)
 
@@ -118,7 +117,7 @@ class GrabController:
                 if slot.peak is None or np.linalg.norm(vel) > np.linalg.norm(slot.peak):
                     slot.peak = vel.copy()
                 if slot.count >= self.hold_frames:
-                    events.append(Release(name, slot.holding, slot.peak * THROW_GAIN))
+                    events.append(Release(name, slot.holding, slot.peak * config.THROW_GAIN))
                     held.discard(slot.holding)
                     slot.holding, slot.count, slot.peak = None, 0, None
                 continue

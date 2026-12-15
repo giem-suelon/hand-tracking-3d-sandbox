@@ -154,6 +154,12 @@ class _StubView:
     def toggle_stats(self):
         pass
 
+    def set_stats_visible(self, on):
+        self.stats_visible = on
+
+    def show_menu(self, menu, state, on_change):
+        self.menu_open = menu.open
+
     def show_hints(self):
         pass
 
@@ -316,8 +322,8 @@ def test_choose_calibration_flags(monkeypatch, tmp_path, capsys):
     assert (got.near_size, got.far_size) == app.DEFAULT_CALIBRATION
     assert app.choose_calibration(app.parse_args([])) is None  # webcam: always calibrate at launch
     assert app.choose_calibration(app.parse_args(["--recalibrate"])) is None
-    got = app.choose_calibration(app.parse_args(["--skip-calibration"]))
-    assert (got.near_size, got.far_size) == (3000.0, 1500.0)
+    with pytest.raises(SystemExit):  # no way around it
+        app.parse_args(["--skip-calibration"])
     capsys.readouterr()
     got = app.choose_calibration(app.parse_args(["--replay", "x.npz", "--recalibrate"]))
     assert got is not None
@@ -498,3 +504,63 @@ def test_f_switches_view_and_depth_direction_and_lets_go(sandbox):
     assert not sb.world._held  # switching must not carry (or fling) objects
     sb.on_key("f")
     assert sb.first_person and sb.view.first_person and sb.builder.first_person
+
+
+def _stub_sandbox(monkeypatch, calibration):
+    import types
+
+    monkeypatch.setitem(sys.modules, "handsandbox.scene", types.SimpleNamespace(SceneView=_StubView))
+    return app.Sandbox(_IdSource(), calibration, can_calibrate=True, use_rules=True)
+
+
+def test_escape_opens_settings_instead_of_quitting(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+    sb = _stub_sandbox(monkeypatch, app.Calibration(*app.DEFAULT_CALIBRATION))
+    sb.on_key("escape")
+    assert sb.menu.open and not sb.quit_requested
+    sb.on_key("escape")
+    assert not sb.menu.open and not sb.quit_requested
+
+
+def test_menu_keys_change_settings_and_quit_is_an_item(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(config, "THROW_GAIN", 1.0)
+    sb = _stub_sandbox(monkeypatch, app.Calibration(*app.DEFAULT_CALIBRATION))
+    sb.on_key("escape")
+    assert sb.menu.selected.key == "THROW_GAIN"
+    sb.on_key("right arrow")
+    assert config.THROW_GAIN == pytest.approx(1.1)
+    sb.on_key("left arrow"); sb.on_key("left arrow")
+    assert config.THROW_GAIN == pytest.approx(0.9)
+    cam = sb.show_camera
+    sb.menu_change([i.key for i in sb.menu.items].index("show_camera"))  # a mouse click
+    assert sb.show_camera != cam
+    sb.menu_change([i.key for i in sb.menu.items].index("quit"))
+    assert sb.quit_requested
+
+
+def test_menu_pauses_the_game(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+    sb = _stub_sandbox(monkeypatch, app.Calibration(*app.DEFAULT_CALIBRATION))
+    sb.world.step(0.5)
+    before = [tuple(o.pos) for o in sb.world.objects()]
+    sb.world._bodies[0].node.setLinearVelocity(app_vec(1.0))
+    sb.on_key("escape")
+    for _ in range(10):
+        sb.tick(1 / 60)
+    assert [tuple(o.pos) for o in sb.world.objects()] == before
+
+
+def app_vec(x):
+    from panda3d.core import Vec3
+    return Vec3(x, 0, 0)
+
+
+def test_game_keys_wait_until_calibrated(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+    sb = _stub_sandbox(monkeypatch, None)
+    assert sb.calib_screen is not None
+    sb.on_key("f")
+    assert sb.first_person  # ignored while calibrating
+    sb.on_key("escape")
+    assert sb.menu.open  # but the menu (and Quit) is always there

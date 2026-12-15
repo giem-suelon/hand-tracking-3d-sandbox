@@ -27,6 +27,7 @@ secrets*.json
 # Local-only artifacts
 models/*.task
 calibration.json
+settings.json
 data/raw/
 recordings/
 

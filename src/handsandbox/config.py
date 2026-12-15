@@ -40,6 +40,12 @@ PHYSICS_DT = 1 / 120
 # throw); a block set down within STACK_SNAP of the centre of the block under
 # it is squared onto it.
 PLACE_SPEED = 0.5  # m/s
+# Held objects turn with the hand. HOLD_LEVEL keeps blocks level instead
+# (easier stacking, no tilting); ROTATION_SMOOTHING is the time constant that
+# steadies the tracked hand's orientation (s).
+HOLD_LEVEL = False
+ROTATION_SMOOTHING = 0.06
+MAX_SPIN = 15.0  # rad/s cap on the spin a throw passes on
 STACK_SNAP = 0.035  # m
 
 # Resolved against the repo root (this file is src/handsandbox/config.py), so
@@ -47,6 +53,7 @@ STACK_SNAP = 0.035  # m
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_PATH = str(ROOT / "models" / "hand_landmarker.task")
 CALIBRATION_PATH = str(ROOT / "calibration.json")
+SETTINGS_PATH = str(ROOT / "settings.json")  # Settings menu values
 GESTURE_MODEL_PATH = str(ROOT / "models" / "gestures.joblib")
 
 GESTURES = ("open", "grab", "pinch", "point")

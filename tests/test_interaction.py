@@ -71,7 +71,7 @@ def test_single_noisy_frame_does_not_release():
 def test_release_carries_hand_velocity(monkeypatch):
     import handsandbox.interaction as inter
 
-    monkeypatch.setattr(inter, "THROW_GAIN", 2.0)
+    monkeypatch.setattr(inter.config, "THROW_GAIN", 2.0)
     c = GrabController(hold_frames=3)
     objs = [obj(1)]
     run(c, {"Right": hand()}, objs, 3)

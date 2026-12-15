@@ -307,3 +307,100 @@ def test_palm_collider_is_back_after_reset_while_holding():
     assert "Right" in w._palm_out
     w.reset()
     assert "Right" not in w._palm_out
+
+
+
+# ---- held objects follow the hand's rotation ----------------------------------
+def _rot_y(deg):
+    a = np.radians(deg)
+    return np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+
+
+def _rot_x(deg):
+    a = np.radians(deg)
+    return np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+
+
+def _held_turned(rot_end, steps=40):
+    w = PhysicsWorld()
+    oid = w.add_box((0.04, 0.04, 0.04), (0.0, 0.25, 0.0))
+    palm = np.array([0.0, 0.3, 0.0])
+    w.set_palm("Right", palm, np.eye(3))
+    w.step(1 / 60)
+    w.hold("Right", oid)
+    for _ in range(12):  # grip settles (0.2 s) before the wrist turns
+        w.set_palm("Right", palm, np.eye(3))
+        w.step(1 / 60)
+    for k in np.linspace(0, 1, steps):
+        from handsandbox.physics import _from_matrix, _slerp
+        r = _qmat(_slerp(_from_matrix(np.eye(3)), _from_matrix(rot_end), float(k)))
+        w.set_palm("Right", palm, r)
+        w.step(1 / 60)
+    for _ in range(30):  # let the smoothing settle
+        w.set_palm("Right", palm, rot_end)
+        w.step(1 / 60)
+    return w, oid
+
+
+def _qmat(q):
+    from handsandbox.physics import _qmat as m
+    return m(q)
+
+
+def test_held_block_turns_with_the_hand():
+    w, oid = _held_turned(_rot_y(60))
+    m = _qmat(w.pose(oid)[1])
+    assert np.allclose(m, _rot_y(60), atol=0.03)
+
+
+def test_held_block_tilts_with_the_hand_and_stays_above_the_table():
+    w, oid = _held_turned(_rot_x(45))
+    assert np.allclose(_qmat(w.pose(oid)[1]), _rot_x(45), atol=0.03)
+    assert w.pose(oid)[0][1] >= 0.04 * np.sqrt(2) - 1e-3  # tilted cube's corner stays above the table
+
+
+def test_hold_level_setting_keeps_blocks_flat(monkeypatch):
+    from handsandbox import config
+    monkeypatch.setattr(config, "HOLD_LEVEL", True)
+    w, oid = _held_turned(_rot_x(45))
+    assert _upright(w.pose(oid)[1], tol=1e-4)
+
+
+def test_wrist_flick_spins_a_thrown_ball():
+    w = PhysicsWorld()
+    oid = w.add_sphere(0.04, (0.0, 0.25, 0.0))
+    palm = np.array([0.0, 0.3, 0.0])
+    w.set_palm("Right", palm, np.eye(3))
+    w.step(1 / 60)
+    w.hold("Right", oid)
+    for _ in range(12):
+        w.set_palm("Right", palm, np.eye(3))
+        w.step(1 / 60)
+    for i in range(12):  # turning ~6 rad/s about y
+        w.set_palm("Right", palm, _rot_y(6 * i))
+        w.step(1 / 60)
+    w.release(oid, np.array([2.0, 0.5, 0.0]))
+    spin = np.array(w._bodies[oid].node.getAngularVelocity())
+    assert spin[1] > 2.0 and abs(spin[0]) < 1.0
+
+
+def test_no_rotation_info_keeps_old_behaviour():
+    w, oid = PhysicsWorld(), None
+    oid = w.add_box((0.04, 0.04, 0.04), (0.0, 0.25, 0.0))
+    w.set_palm("Right", np.array([0.0, 0.3, 0.0]))
+    w.step(1 / 60)
+    w.hold("Right", oid)
+    for _ in range(20):
+        w.step(1 / 60)
+    assert _upright(w.pose(oid)[1], tol=1e-4)
+
+
+def test_fist_closing_tilt_right_after_grab_is_ignored():
+    w = PhysicsWorld()
+    oid = w.add_box((0.04, 0.04, 0.04), (0.0, 0.25, 0.0))
+    palm = np.array([0.0, 0.3, 0.0])
+    w.set_palm("Right", palm, np.eye(3)); w.step(1 / 60)
+    w.hold("Right", oid)
+    for _ in range(30):  # palm reads 10 deg tilted from the start of the hold, and stays there
+        w.set_palm("Right", palm, _rot_x(10)); w.step(1 / 60)
+    assert _upright(w.pose(oid)[1], tol=1e-3)

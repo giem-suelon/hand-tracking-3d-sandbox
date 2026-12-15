@@ -91,6 +91,7 @@ camera, then as far back as is comfortable.
 | Key / gesture | Action |
 |---|---|
 | Close hand or pinch near a lit-up object | grab |
+| Turn your wrist while holding | the object turns with your hand; a wrist flick spins a throw (Settings → Hold blocks level keeps blocks flat instead) |
 | Open hand | release; swing first to throw |
 | Open slowly over a block | place it: it is set down gently and squared onto the block under it |
 | R | reset the scene |
@@ -99,11 +100,11 @@ camera, then as far back as is comfortable.
 | F | switch between first-person view (default: reaching toward the screen reaches into the scene) and the overview from across the table (mirror-like depth) |
 | Tab | show or hide performance stats (FPS, detection rate, latency) |
 | H | show the key hints again (they fade after a few seconds) |
-| Esc | quit |
+| Esc | settings menu (pauses the game): throw strength, gentle-place speed, stack assist, grab reach, hold blocks level, camera preview, view, stats, recalibrate, reset, quit. Arrow keys or WASD + Enter, or click. Values are saved to `settings.json`. |
 
 Options:
 - `--camera N` picks another webcam.
-- Calibration runs every time the app opens with the webcam (lighting and seating change between sessions). `--skip-calibration` reuses the last one.
+- Calibration runs every time the app opens with the webcam and cannot be skipped (lighting and seating change between sessions); the game starts once it is done.
 - `--replay FILE.npz` plays a recorded session instead of the camera.
 - `--rules` uses the rule-based gesture classifier instead of a trained model.
 - `--default-calibration` ignores `calibration.json` and uses a default calibration.

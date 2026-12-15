@@ -295,6 +295,12 @@ class SceneView:
     def toggle_stats(self) -> None:
         self.overlay.toggle_stats()
 
+    def set_stats_visible(self, on: bool) -> None:
+        self.overlay.set_stats_visible(on)
+
+    def show_menu(self, menu, state: dict, on_change) -> None:
+        self.overlay.menu.show(menu, state, on_change)
+
     def show_hints(self) -> None:
         self.overlay.show_hints()
 
@@ -315,7 +321,9 @@ class SceneView:
             return
         h, w = image.shape[:2]
         tex = self._preview_tex
-        if tex is None or tex.getXSize() != w or tex.getYSize() != h:
+        if tex is None or tex.getXSize() != w or tex.getYSize() != h \
+                or getattr(self, "_preview_aspect", None) != window.aspect_ratio:
+            self._preview_aspect = window.aspect_ratio
             tex = PandaTexture("camera-preview")
             tex.setup2dTexture(w, h, PandaTexture.T_unsigned_byte, PandaTexture.F_rgb)
             self._preview_tex = tex
