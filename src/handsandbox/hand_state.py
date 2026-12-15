@@ -77,10 +77,24 @@ class HandStateBuilder:
     def update(self, frames: list[HandFrame]) -> dict[str, HandState]:
         out: dict[str, HandState] = {}
         for frame in frames:
-            tr = self._tracks.setdefault(frame.handedness, _HandTrack())
+            if not (
+                np.all(np.isfinite(frame.image_landmarks))
+                and np.all(np.isfinite(frame.world_landmarks))
+                and np.isfinite(frame.timestamp)
+            ):
+                continue
+            label = frame.handedness
+            if label in out:
+                # Duplicate label in one frame: use the other hand's label if free.
+                other = {"Left": "Right", "Right": "Left"}.get(label)
+                if other is None or other in out:
+                    continue
+                label = other
+            tr = self._tracks.setdefault(label, _HandTrack())
             t = frame.timestamp
             raw = self._raw_palm(frame)
-            if tr.last_pos is not None and np.linalg.norm(raw - tr.last_pos) > JUMP_RESET:
+            # xy only: depth from 1/size is too noisy to trigger resets.
+            if tr.last_pos is not None and np.linalg.norm(raw[:2] - tr.last_pos[:2]) > JUMP_RESET:
                 tr.reset()
             xy = tr.xy(t, raw[:2])
             z = tr.z(t, raw[2:])
@@ -92,8 +106,8 @@ class HandStateBuilder:
             rel = world - world[list(PALM_INDICES)].mean(axis=0)
             rel[:, 1] = -rel[:, 1]  # MediaPipe y points down
             rel = tr.joints(t, rel * HAND_SCALE)
-            out[frame.handedness] = HandState(
-                handedness=frame.handedness,
+            out[label] = HandState(
+                handedness=label,
                 palm_pos=pos,
                 joints=pos + rel,
                 velocity=tr.vel.velocity(),

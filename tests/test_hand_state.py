@@ -41,11 +41,14 @@ def test_top_of_image_is_high():
 def test_hand_missing_resets_state():
     b = HandStateBuilder(CAL)
     for i in range(10):
-        b.update([make_frame(0.2 + 0.001 * i, 0.5, t=i / 30)])
+        b.update([make_frame(0.30 + 0.002 * i, 0.5, t=i / 30)])
     assert b.update([]) == {}
-    raw = HandStateBuilder(CAL).update([make_frame(0.8, 0.3, t=1.0)])["Right"]
-    s = b.update([make_frame(0.8, 0.3, t=1.0)])["Right"]
+    # reappears close to the old position (within JUMP_RESET): only the
+    # track deletion can make the first output unfiltered
+    raw = HandStateBuilder(CAL).update([make_frame(0.36, 0.5, t=1.0)])["Right"]
+    s = b.update([make_frame(0.36, 0.5, t=1.0)])["Right"]
     assert np.allclose(s.palm_pos, raw.palm_pos)
+    assert np.allclose(s.joints, raw.joints)
     assert np.allclose(s.velocity, 0)
 
 
@@ -88,3 +91,60 @@ def test_state_shapes_and_types():
     assert isinstance(s, HandState)
     assert s.palm_pos.shape == (3,) and s.joints.shape == (21, 3)
     assert s.world_landmarks.shape == (21, 3)
+
+
+def test_jump_uses_xy_only():
+    b = HandStateBuilder(CAL)
+    f0 = make_frame(0.5, 0.5, t=0.0)
+    b.update([f0])
+    # same xy, much larger apparent size -> big z change, no reset
+    lm = f0.image_landmarks.copy()
+    c = lm[:, :2].mean(axis=0)
+    lm[:, :2] = c + (lm[:, :2] - c) * 2.5
+    f1 = HandFrame(1 / 30, "Right", lm, f0.world_landmarks, f0.image_size)
+    raw = HandStateBuilder(CAL).update([f1])["Right"]
+    s = b.update([f1])["Right"]
+    assert not np.isclose(s.palm_pos[2], raw.palm_pos[2])  # smoothed, not reset
+
+
+def test_joint_mapping(monkeypatch):
+    from handsandbox import hand_state
+
+    def build(scale):
+        monkeypatch.setattr(hand_state, "HAND_SCALE", scale)
+        f = make_frame()
+        world = np.zeros((21, 3))
+        world[8] = (0.0, 0.1, 0.0)  # fingertip, y-down => below palm
+        f = HandFrame(f.timestamp, f.handedness, f.image_landmarks, world, f.image_size)
+        return HandStateBuilder(CAL).update([f])["Right"]
+
+    s1 = build(1.0)
+    assert s1.joints[8][1] < s1.palm_pos[1]
+    assert np.allclose(s1.joints[list(PALM)].mean(axis=0), s1.palm_pos, atol=0.02)
+    d1 = s1.palm_pos[1] - s1.joints[8][1]
+    s2 = build(2.0)
+    d2 = s2.palm_pos[1] - s2.joints[8][1]
+    assert abs(d2 / d1 - 2.0) < 1e-6
+
+
+def test_duplicate_handedness_relabelled_or_dropped():
+    a = make_frame(0.3, 0.5, hand="Right")
+    b = make_frame(0.7, 0.5, hand="Right")
+    out = HandStateBuilder(CAL).update([a, b])
+    assert set(out) == {"Right", "Left"}
+    assert out["Left"].palm_pos[0] > out["Right"].palm_pos[0]
+    c = make_frame(0.5, 0.5, hand="Left")
+    out = HandStateBuilder(CAL).update([a, c, b])
+    assert set(out) == {"Right", "Left"}  # third hand dropped
+
+
+def test_non_finite_first_frame_skipped():
+    f = make_frame()
+    bad = f.image_landmarks.copy()
+    bad[3, 0] = np.nan
+    badw = f.world_landmarks.copy()
+    badw[2, 1] = np.inf
+    b = HandStateBuilder(CAL)
+    assert b.update([HandFrame(0.0, "Right", bad, f.world_landmarks, f.image_size)]) == {}
+    assert b.update([HandFrame(0.0, "Right", f.image_landmarks, badw, f.image_size)]) == {}
+    assert "Right" in b.update([f])
