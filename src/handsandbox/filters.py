@@ -11,6 +11,10 @@ def _alpha(cutoff: float, dt: float) -> float:
 
 class OneEuroFilter:
     def __init__(self, min_cutoff: float = 1.0, beta: float = 0.0, d_cutoff: float = 1.0):
+        if not min_cutoff > 0:
+            raise ValueError("min_cutoff must be > 0")
+        if not d_cutoff > 0:
+            raise ValueError("d_cutoff must be > 0")
         self.min_cutoff = min_cutoff
         self.beta = beta
         self.d_cutoff = d_cutoff
@@ -23,11 +27,13 @@ class OneEuroFilter:
 
     def __call__(self, t: float, x: np.ndarray) -> np.ndarray:
         x = np.asarray(x, dtype=float)
+        finite = bool(np.all(np.isfinite(x))) and math.isfinite(t)
         if self._t is None:
-            self._t, self._x, self._dx = t, x.copy(), np.zeros_like(x)
+            if finite:
+                self._t, self._x, self._dx = t, x.copy(), np.zeros_like(x)
             return x.copy()
         dt = t - self._t
-        if dt <= 0:
+        if not finite or not (dt > 1e-9):
             return self._x.copy()
         dx = (x - self._x) / dt
         a_d = _alpha(self.d_cutoff, dt)
