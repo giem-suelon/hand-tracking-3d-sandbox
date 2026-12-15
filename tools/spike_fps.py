@@ -10,12 +10,24 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from ursina import Entity, Text, Ursina, color  # noqa: E402
 
-from handsandbox.tracking import HandTracker  # noqa: E402
+from handsandbox.tracking import HandTracker
+from handsandbox.types import CameraUnavailable  # noqa: E402
 
 
 def main() -> None:
     tracker = HandTracker()
-    tracker.start()
+    try:
+        tracker.start()
+    except CameraUnavailable as e:
+        print(f"Camera unavailable: {e}")
+        return
+    try:
+        _run(tracker)
+    finally:
+        tracker.stop()
+
+
+def _run(tracker: HandTracker) -> None:
     app = Ursina(borderless=False)
     label = Text(text="", position=(-0.85, 0.45), origin=(-0.5, 0), color=color.white)
     state = {"frames": 0, "t0": time.monotonic(), "render": 0.0}
@@ -34,10 +46,7 @@ def main() -> None:
 
     ticker = Entity()
     ticker.update = update  # Ursina calls update() on every entity each frame
-    try:
-        app.run()
-    finally:
-        tracker.stop()
+    app.run()
 
 
 if __name__ == "__main__":

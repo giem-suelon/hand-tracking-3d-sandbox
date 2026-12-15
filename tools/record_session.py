@@ -1,7 +1,7 @@
-"""Record hand sessions to recordings/<timestamp>.npz while Space is held.
+"""Record hand sessions to recordings/<timestamp>.npz while recording is toggled on.
 
 Shows the camera with landmarks drawn (live window only; images are never saved).
-Press Space to record, Esc/q to quit.
+Press Space to toggle recording on/off, Esc/q to quit.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import cv2
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from handsandbox.tracking import HandTracker, save_session  # noqa: E402
-from handsandbox.types import HandFrame  # noqa: E402
+from handsandbox.types import CameraUnavailable, HandFrame  # noqa: E402
 
 CONNECTIONS = [
     (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
@@ -36,38 +36,45 @@ def _draw(canvas, hands: list[HandFrame]) -> None:
 
 
 def main() -> None:
-    import ctypes
-
     tracker = HandTracker()
-    tracker.start()
-    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
+    try:
+        tracker.start()
+    except CameraUnavailable as e:
+        print(f"Camera unavailable: {e}")
+        return
     recorded: list[list[HandFrame]] = []
-    last_stamp = None
+    recording = False
+    last_ts = None  # last detection timestamp already handled
     try:
         while True:
-            ok, img = cap.read()
-            if not ok:
-                continue
-            img = cv2.flip(img, 1)
             hands = tracker.latest()
-            _draw(img, hands)
-            VK_SPACE = 0x20
-            recording = bool(ctypes.windll.user32.GetAsyncKeyState(VK_SPACE) & 0x8000) if os.name == "nt" else False
-            if recording:
-                stamp = hands[0].timestamp if hands else None
-                if hands and stamp != last_stamp:
-                    recorded.append(hands)
-                    last_stamp = stamp
-                cv2.putText(img, f"REC {len(recorded)}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-            cv2.imshow("record_session (hold Space to record, Esc to quit)", img)
-            key = cv2.waitKey(1) & 0xFF
+            img = tracker.latest_frame()
+            if img is not None:
+                img = img.copy()
+                _draw(img, hands)
+                if recording:
+                    # new detection results, plus one empty entry when hands are lost
+                    if hands and hands[0].timestamp != last_ts:
+                        recorded.append(hands)
+                        last_ts = hands[0].timestamp
+                    elif not hands and last_ts is not None:
+                        recorded.append([])
+                        last_ts = None
+                    cv2.putText(img, f"REC {len(recorded)}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                else:
+                    cv2.putText(img, "Space: start/stop recording, Esc: quit", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                cv2.imshow("record_session", img)
+            key = cv2.waitKey(15) & 0xFF
             if key in (27, ord("q")):
                 break
-            if os.name != "nt" and key == ord(" "):
-                recorded.append(hands)
+            if key == ord(" "):
+                recording = not recording
+                last_ts = None
+            if not tracker.alive:
+                print(f"Tracker stopped: {tracker.error}")
+                break
     finally:
         tracker.stop()
-        cap.release()
         cv2.destroyAllWindows()
     if recorded:
         os.makedirs("recordings", exist_ok=True)

@@ -24,6 +24,7 @@ __all__ = [
 ]
 
 _FIRST_FRAME_TIMEOUT = 3.0
+_READ_FAIL_CLEAR = 0.5
 
 
 class HandTracker:
@@ -43,6 +44,8 @@ class HandTracker:
         self.width = width
         self.height = height
         self.fps = 0.0
+        self.error: Exception | None = None
+        self._frame: np.ndarray | None = None
         self._lock = threading.Lock()
         self._latest: list[HandFrame] = []
         self._stop = threading.Event()
@@ -50,7 +53,13 @@ class HandTracker:
         self._cap = None
         self._landmarker = None
 
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
     def start(self) -> None:
+        if self.alive:
+            return
         import cv2
 
         backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
@@ -79,6 +88,7 @@ class HandTracker:
             cap.release()
             raise
         self._cap = cap
+        self.error = None
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, args=(first,), name="HandTracker", daemon=True
@@ -86,7 +96,6 @@ class HandTracker:
         self._thread.start()
 
     def _make_landmarker(self):
-        import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
 
         options = vision.HandLandmarkerOptions(
@@ -94,24 +103,46 @@ class HandTracker:
             running_mode=vision.RunningMode.VIDEO,
             num_hands=self.num_hands,
         )
-        self._mp = mp
         return vision.HandLandmarker.create_from_options(options)
 
-    def _run(self, first) -> None:
-        import cv2
+    def _publish(self, hands: list[HandFrame], frame=None) -> None:
+        with self._lock:
+            self._latest = hands
+            if frame is not None:
+                self._frame = frame
 
-        mp = self._mp
+    def _run(self, first) -> None:
+        try:
+            self._loop(first)
+        except Exception as e:  # thread death must not leave stale hands
+            self.error = e
+        finally:
+            self.fps = 0.0
+            self._publish([])
+
+    def _loop(self, first) -> None:
+        import cv2
+        import mediapipe as mp
+
         last_ms = -1
         ema = 0.0
         last_t = None
         img = first
+        fail_since = None
         while not self._stop.is_set():
             if img is None:
                 ok, img = self._cap.read()
                 if not ok or img is None:
-                    time.sleep(0.005)
                     img = None
+                    now = time.monotonic()
+                    if fail_since is None:
+                        fail_since = now
+                    elif now - fail_since > _READ_FAIL_CLEAR:
+                        self._publish([])
+                        self.fps = 0.0
+                    time.sleep(0.005)
                     continue
+            fail_since = None
             frame = cv2.flip(img, 1)  # selfie view
             img = None
             h, w = frame.shape[:2]
@@ -141,8 +172,7 @@ class HandTracker:
                         image_size=(w, h),
                     )
                 )
-            with self._lock:
-                self._latest = hands
+            self._publish(hands, frame)
             if last_t is not None:
                 dt = now - last_t
                 if dt > 0:
@@ -155,10 +185,18 @@ class HandTracker:
         with self._lock:
             return list(self._latest)
 
+    def latest_frame(self) -> np.ndarray | None:
+        """Mirrored BGR frame last run through detection (memory only)."""
+        with self._lock:
+            return self._frame
+
     def stop(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
+        t = self._thread
+        if t is not None:
+            t.join(timeout=5.0)
+            if t.is_alive():
+                return  # never free resources the thread is still using
             self._thread = None
         if self._landmarker is not None:
             self._landmarker.close()
