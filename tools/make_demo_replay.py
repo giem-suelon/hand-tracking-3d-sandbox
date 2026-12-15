@@ -22,6 +22,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from handsandbox.config import HAND_Y, TABLE_X, TABLE_Z  # noqa: E402
+from handsandbox.depth import KNUCKLE_TO_PALM  # noqa: E402
 from handsandbox.tracking import save_session  # noqa: E402
 from handsandbox.types import HandFrame  # noqa: E402
 
@@ -74,7 +75,8 @@ def make_frame(t: float, handedness: str, scene_pos, curl: float) -> HandFrame:
     x, y, z = scene_pos
     world = hand_pose(curl, handedness)
     w, h = IMAGE_SIZE
-    k = _size_for_depth(z) / PALM_LEN  # px per metre
+    bar = float(np.linalg.norm(world[17] - world[5]))  # knuckle width, m
+    k = _size_for_depth(z) / (bar * KNUCKLE_TO_PALM)  # px per metre: palm_size() hits the target
     img = np.zeros((21, 3))
     img[:, 0] = world[:, 0] * k / w
     img[:, 1] = world[:, 1] * k / h

@@ -44,17 +44,14 @@ def main() -> int:
         run("unit tests", [PY, "-m", "pytest", "-q"]),
         run("secret scan (all tracked files)", [PY, "tools/check_secrets.py", "--all"]),
     ]
-    recordings = sorted((ROOT / "recordings").glob("*.npz"), key=lambda p: p.stat().st_mtime)
-    if (ROOT / "src/handsandbox/app.py").exists() and recordings:
-        results.append(
-            run(
-                "replay smoke test",
-                smoke_cmd(recordings[-1]),
-                timeout=120,
-            )
-        )
-    else:
-        print("SKIP  replay smoke test (needs app + a recording in recordings/)")
+    # The scripted demo (reach, grab, carry, release) is regenerated every
+    # run, so it always matches the current depth measure and never depends
+    # on the user's own recordings.
+    demo = ROOT / "recordings" / "demo_synthetic.npz"
+    made = run("make scripted demo replay", [PY, "tools/make_demo_replay.py", "--out", str(demo)])
+    results.append(made)
+    if made:
+        results.append(run("replay smoke test", smoke_cmd(demo), timeout=120))
     failed = results.count(False)
     print(f"\n{len(results) - failed}/{len(results)} checks passed")
     return 1 if failed else 0

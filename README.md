@@ -30,10 +30,13 @@ app estimates distance from how big your hand looks:
 1. **Finger pose** comes from MediaPipe's 3D world landmarks, which are reliable.
 2. **Hand distance** comes from apparent palm size, which is roughly
    proportional to 1/distance. A quick, about 7-second calibration (hand near, then far)
-   maps that size onto the table's depth. The size is measured tilt-proof: the
-   rigid palm points (wrist and knuckles) on screen are compared with the same
-   points in MediaPipe's metric 3D hand. A palm tipping away, or a fist closing,
-   shrinks both equally, so the hand no longer drifts back when you grab.
+   maps that size onto the table's depth. The size is the **knuckle width** (index
+   knuckle to pinky knuckle), the one part of the hand a fist does not move.
+   Measured on a recorded open/close test (`tools/analyze_open_close.py`), a fist
+   changed it ~2.4%, against ~13% for wrist-to-knuckle lengths (the knuckles fold
+   toward the camera) — cutting the fake depth jump on grabbing from ~10 cm to
+   ~1.7 cm. When the hand turns edge-on, the width is corrected by the angle of
+   the knuckle bar in MediaPipe's 3D hand.
 3. **Smoothing** is stronger on depth, the noisiest axis.
 4. **The design hides the remaining error:**
    - a shallow tabletop;

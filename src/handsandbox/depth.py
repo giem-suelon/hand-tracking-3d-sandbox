@@ -1,4 +1,4 @@
-"""Depth from apparent hand size (tilt-corrected), with near/far calibration. Pure Python + NumPy."""
+"""Depth from apparent knuckle width (tilt-corrected), with near/far calibration. Pure Python + NumPy."""
 
 from __future__ import annotations
 
@@ -29,16 +29,18 @@ class Calibration:
             raise CalibrationError("need near_size > far_size > 0")
 
 
-# Rigid palm points: wrist and the four finger knuckles (MCPs). They do not
-# move relative to each other when the fingers curl.
+# Rigid palm points: wrist and the four finger knuckles (MCPs).
 RIGID_PALM = (0, 5, 9, 13, 17)
-REF_PALM_LEN = 0.09  # m; reports the scale as "px of a 9 cm palm" (old units)
-_MIN_WORLD_SPREAD = 0.012  # m RMS; below this the 3D palm is too degenerate
+# Typical palm length (wrist -> middle knuckle) / knuckle width (index ->
+# pinky knuckle). Scales knuckle width to "palm length" pixels, the unit
+# calibrations use.
+KNUCKLE_TO_PALM = 1.12
+MAX_FORESHORTENING = 2.0  # knuckle bar turned > 60 deg from the screen: use the span
 
 
 def _span_size(frame: HandFrame) -> float:
     """Larger of wrist->middle-MCP and index-MCP->pinky-MCP distance, in pixels.
-    Shrinks when the palm tilts away from the camera."""
+    Changes when the palm tilts and when the fingers curl."""
     w, h = frame.image_size
     lm = frame.image_landmarks[:, :2] * np.array([w, h])
     a = float(np.linalg.norm(lm[9] - lm[0]))
@@ -47,28 +49,29 @@ def _span_size(frame: HandFrame) -> float:
 
 
 def palm_size(frame: HandFrame) -> float:
-    """Apparent palm size in pixels (bigger = closer to the camera).
+    """Apparent hand size in pixels (bigger = closer to the camera).
 
-    Compares the rigid palm points on screen with the same points in
-    MediaPipe's metric 3D hand (world landmarks, which share the camera's
-    orientation): pixels per metre = RMS spread on screen / RMS spread of the
-    3D points seen from the camera. A tilted palm looks shorter in both, so
-    the ratio, and the depth, does not change; curling the fingers moves no
-    rigid point. Scaled to a 9 cm palm so the units match the old measure and
-    existing calibrations stay roughly valid. Falls back to the plain on-screen
-    span when the 3D points are missing or nearly collapsed.
+    Measured on the knuckle bar (index knuckle -> pinky knuckle), the one part
+    of the hand that closing a fist does not move. Recorded open/close tests
+    showed it changing ~2.5% with a fist, where wrist->knuckle lengths changed
+    ~13% (knuckles fold toward the camera) and MediaPipe's 3D palm size ~8%.
+    When the bar turns away from the screen it looks shorter, so it is
+    lengthened by MediaPipe's 3D direction of the bar (its angle only, not its
+    size, which a fist distorts). Past MAX_FORESHORTENING, or without usable
+    3D points, falls back to the on-screen span. Scaled by KNUCKLE_TO_PALM so
+    the units match the palm-length pixels calibrations use.
     """
     w, h = frame.image_size
-    idx = list(RIGID_PALM)
-    img = np.asarray(frame.image_landmarks, dtype=float)[idx, :2] * np.array([w, h])
-    wld = np.asarray(frame.world_landmarks, dtype=float)[idx, :2]
+    img = np.asarray(frame.image_landmarks, dtype=float)[[5, 17], :2] * np.array([w, h])
+    wld = np.asarray(frame.world_landmarks, dtype=float)[[5, 17]]
     if np.all(np.isfinite(img)) and np.all(np.isfinite(wld)):
-        img = img - img.mean(axis=0)
-        wld = wld - wld.mean(axis=0)
-        w_rms = math.sqrt(float(np.sum(wld * wld)) / len(idx))
-        i_rms = math.sqrt(float(np.sum(img * img)) / len(idx))
-        if w_rms >= _MIN_WORLD_SPREAD and i_rms > 0:
-            return i_rms / w_rms * REF_PALM_LEN
+        bar_img = float(np.linalg.norm(img[1] - img[0]))
+        bar_3d = float(np.linalg.norm(wld[1] - wld[0]))
+        bar_3d_xy = float(np.linalg.norm(wld[1, :2] - wld[0, :2]))
+        if bar_img > 0 and bar_3d > 1e-4 and bar_3d_xy > 1e-6:
+            fore = bar_3d / bar_3d_xy
+            if fore <= MAX_FORESHORTENING:
+                return bar_img * fore * KNUCKLE_TO_PALM
     return _span_size(frame)
 
 

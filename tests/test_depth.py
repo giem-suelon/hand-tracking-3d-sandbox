@@ -179,3 +179,38 @@ def test_palm_size_falls_back_when_3d_points_collapse():
     assert palm_size(f) == pytest.approx(_span_size(f))
     f = dataclasses.replace(f, world_landmarks=np.full((21, 3), np.nan))
     assert palm_size(f) == pytest.approx(_span_size(f))
+
+
+def _turn(world, degrees):
+    """Rotate about the camera's y axis: the hand turns edge-on."""
+    a = np.radians(degrees)
+    ry = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    return world @ ry.T
+
+
+def test_palm_size_corrects_turning_edge_on():
+    from tools.make_demo_replay import hand_pose
+
+    k = 2000.0
+    flat = _seen(hand_pose(0.0, "Right"), k)
+    turned = _seen(_turn(hand_pose(0.0, "Right"), 50), k)
+    assert palm_size(turned) == pytest.approx(palm_size(flat), rel=1e-6)
+
+
+def test_palm_size_falls_back_when_almost_fully_edge_on():
+    from handsandbox.depth import _span_size
+    from tools.make_demo_replay import hand_pose
+
+    edge = _seen(_turn(hand_pose(0.0, "Right"), 75), 2000.0)  # knuckle bar nearly end-on
+    assert palm_size(edge) == pytest.approx(_span_size(edge))
+
+
+def test_palm_size_ignores_mediapipe_shrinking_a_fist():
+    """MediaPipe's 3D hand gets smaller in a fist; only its direction is used."""
+    from tools.make_demo_replay import hand_pose
+
+    k = 2000.0
+    world = hand_pose(1.0, "Right")
+    seen = _seen(world, k)
+    shrunk = dataclasses.replace(seen, world_landmarks=world * 0.9)
+    assert palm_size(shrunk) == pytest.approx(palm_size(seen), rel=1e-9)

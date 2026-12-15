@@ -162,7 +162,7 @@ def report(d: dict) -> list[str]:
     lines.append(f"  fwd/back if not pinned at the edge {cm * 100:+6.1f} cm   (correlation {r:+.2f})")
     lines += ["", "Raw causes (open -> closed):"]
     for key, label, unit in (
-        ("size", "palm size used for depth (new)", "px"),
+        ("size", "hand size used for depth      ", "px"),
         ("span", "old on-screen span measure     ", "px"),
         ("world_rms", "MediaPipe 3D palm spread      ", "cm"),
         ("centre_u", "knuckle centre, sideways      ", "px"),
