@@ -20,13 +20,18 @@ def _ellipsoid_dist(palm_pos: np.ndarray, o: ObjectInfo) -> float:
 
 
 def select_target(palm_pos: np.ndarray, objects: list[ObjectInfo], held: set[int]) -> int | None:
-    """Nearest non-held object inside the (z-forgiving) reach ellipsoid."""
-    best_id, best = None, 1.0
+    """Nearest non-held object inside the (z-forgiving) reach ellipsoid.
+
+    Ties go to the first object in `objects`. The target is re-evaluated every
+    frame, so the controller grabs whichever object is nearest on the final
+    frame of the hold, not the first one seen.
+    """
+    best_id, best = None, float("inf")
     for o in objects:
         if o.id in held:
             continue
         dist = _ellipsoid_dist(palm_pos, o)
-        if dist <= best:
+        if dist <= 1.0 and dist < best:
             best_id, best = o.id, dist
     return best_id
 
