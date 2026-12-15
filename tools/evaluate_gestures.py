@@ -1,0 +1,73 @@
+"""Write reports/gestures.md and reports/confusion.png (model vs rule baseline).
+
+Usage: python tools/evaluate_gestures.py [--data data/gestures] [--out reports]
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _p in (ROOT, os.path.join(ROOT, "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+from tools.train_gestures import evaluate_split  # noqa: E402
+
+
+def _table(title: str, block: dict, labels: list[str]) -> str:
+    rows = [f"### {title}", "", f"Accuracy: **{block['accuracy']:.3f}**", "",
+            "| class | precision | recall | f1 | support |", "|---|---|---|---|---|"]
+    for lab in labels:
+        r = block["report"][lab]
+        rows.append(f"| {lab} | {r['precision']:.3f} | {r['recall']:.3f} | {r['f1-score']:.3f} | {int(r['support'])} |")
+    return "\n".join(rows) + "\n"
+
+
+def evaluate(data_dir: str, out_dir: str, seed: int = 0) -> dict:
+    res, _, _ = evaluate_split(data_dir, seed)
+    labels = res["labels"]
+    os.makedirs(out_dir, exist_ok=True)
+    md = ["# Gesture classifier evaluation", "",
+          f"Held-out sessions: {', '.join(res['test_sessions'])} "
+          f"({res['n_test']} test samples, {res['n_train']} train).", "",
+          _table("Random forest", res["model"], labels), _table("Rule baseline", res["rules"], labels)]
+    with open(os.path.join(out_dir, "gestures.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(md))
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4))
+    for ax, key, title in zip(axes, ("model", "rules"), ("Random forest", "Rule baseline")):
+        cm = res[key]["confusion"]
+        ax.imshow(cm, cmap="Blues")
+        ax.set_xticks(range(len(labels)), labels, rotation=45)
+        ax.set_yticks(range(len(labels)), labels)
+        ax.set_xlabel("predicted")
+        ax.set_ylabel("true")
+        ax.set_title(f"{title} ({res[key]['accuracy']:.2f})")
+        for i, row in enumerate(cm):
+            for j, v in enumerate(row):
+                ax.text(j, i, v, ha="center", va="center", color="black")
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "confusion.png"), dpi=120)
+    plt.close(fig)
+    return res
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default=os.path.join(ROOT, "data", "gestures"))
+    ap.add_argument("--out", default=os.path.join(ROOT, "reports"))
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    res = evaluate(a.data, a.out, a.seed)
+    print(f"model {res['model']['accuracy']:.3f} vs rules {res['rules']['accuracy']:.3f}; wrote {a.out}")
+
+
+if __name__ == "__main__":
+    main()
