@@ -13,7 +13,7 @@ from panda3d.bullet import (
     BulletWorld,
     YUp,
 )
-from panda3d.core import NodePath, Point3, Quat, Vec3
+from panda3d.core import NodePath, Quat, Vec3
 
 from handsandbox.config import PHYSICS_DT, TABLE_X, TABLE_Z
 from handsandbox.types import ObjectInfo
@@ -105,6 +105,8 @@ class PhysicsWorld:
         self._palm_pos[hand] = pos.copy()
 
     def remove_palm(self, hand: str) -> None:
+        for oid in [o for o, (h, _) in self._held.items() if h == hand]:
+            self.release(oid, np.zeros(3))
         entry = self._palms.pop(hand, None)
         self._palm_pos.pop(hand, None)
         if entry is not None:
@@ -113,16 +115,19 @@ class PhysicsWorld:
             path.removeNode()
 
     # ---- grabbing -----------------------------------------------------
-    def hold(self, hand: str, obj_id: int) -> None:
-        body = self._bodies[obj_id]
+    def hold(self, hand: str, obj_id: int) -> bool:
+        """Hold obj_id at its current offset from the palm. Returns False if
+        the hand has no palm or obj_id is unknown (nothing is held)."""
+        body = self._bodies.get(obj_id)
         palm = self._palm_pos.get(hand)
-        if palm is None:
-            return
+        if body is None or palm is None:
+            return False
         pos = np.array(body.np.getPos(), dtype=float)
         body.node.setLinearVelocity(Vec3(0, 0, 0))
         body.node.setAngularVelocity(Vec3(0, 0, 0))
         body.node.setKinematic(True)
         self._held[obj_id] = (hand, pos - palm)
+        return True
 
     def release(self, obj_id: int, velocity: np.ndarray) -> None:
         body = self._bodies[obj_id]
@@ -139,11 +144,13 @@ class PhysicsWorld:
             if palm is not None:
                 self._bodies[oid].np.setPos(*(palm + offset))
         self.world.doPhysics(dt, 8, PHYSICS_DT)
-        for body in self._bodies.values():
+        for oid, body in self._bodies.items():
             if body.np.getY() < RESPAWN_Y:
-                self._respawn(body)
+                self._respawn(oid, body)
 
-    def _respawn(self, body: _Body) -> None:
+    def _respawn(self, oid: int, body: _Body) -> None:
+        self._held.pop(oid, None)
+        body.node.setKinematic(False)
         body.np.setPos(*body.spawn)
         body.np.setQuat(Quat.identQuat())
         body.node.clearForces()
@@ -153,9 +160,8 @@ class PhysicsWorld:
 
     def reset(self) -> None:
         self._held.clear()
-        for body in self._bodies.values():
-            body.node.setKinematic(False)
-            self._respawn(body)
+        for oid, body in self._bodies.items():
+            self._respawn(oid, body)
 
     # ---- queries ------------------------------------------------------
     def objects(self) -> list[ObjectInfo]:
