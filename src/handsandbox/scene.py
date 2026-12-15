@@ -10,7 +10,6 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from panda3d.bullet import BulletBoxShape, BulletCylinderShape, BulletSphereShape
 from panda3d.core import LQuaternion, Vec3
 from ursina import (
     AmbientLight,
@@ -52,24 +51,16 @@ OBJECT_COLORS = {
 HIGHLIGHT_COLOR = color.white
 
 
-def _describe_body(world: PhysicsWorld, oid: int) -> tuple[str, tuple[float, float, float]]:
-    """Kind and render scale of a physics body, read from its Bullet shape.
-
-    PhysicsWorld has no public shape query, so this reads its body table.
-    """
-    shape = world._bodies[oid].node.getShape(0)  # noqa: SLF001 (read-only)
-    if isinstance(shape, BulletBoxShape):
-        h = shape.getHalfExtentsWithoutMargin()
-        return "box", (2 * h.x, 2 * h.y, 2 * h.z)
-    if isinstance(shape, BulletSphereShape):
-        d = 2 * shape.getRadius()
-        return "sphere", (d, d, d)
-    if isinstance(shape, BulletCylinderShape):
-        h = shape.getHalfExtentsWithoutMargin()  # y = half height (YUp)
-        d = 2 * shape.getRadius()
-        return "cylinder", (d, 2 * h.y, d)
-    r = 2 * world._bodies[oid].radius  # noqa: SLF001
-    return "sphere", (r, r, r)
+def _render_scale(kind: str, dims: tuple) -> tuple[float, float, float]:
+    """Entity scale for a PhysicsWorld.shape_info() result."""
+    if kind == "box":
+        hx, hy, hz = dims
+        return 2 * hx, 2 * hy, 2 * hz
+    if kind == "cylinder":
+        r, height = dims
+        return 2 * r, height, 2 * r
+    d = 2 * dims[0]
+    return d, d, d
 
 
 class _HandView:
@@ -166,7 +157,8 @@ class SceneView:
         self._objects: dict[int, Entity] = {}
         self._base_colors: dict[int, object] = {}
         for info in world.objects():
-            kind, scale = _describe_body(world, info.id)
+            kind, dims = world.shape_info(info.id)
+            scale = _render_scale(kind, dims)
             model = "cube" if kind == "box" else "sphere"
             if kind == "cylinder":
                 model = Cylinder(resolution=20, radius=0.5, start=-0.5, height=1)

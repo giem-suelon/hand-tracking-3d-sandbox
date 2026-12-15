@@ -2,12 +2,13 @@
 windowed replay smoke run in a subprocess. The real webcam is never opened."""
 
 import os
+import re
 import subprocess
 import sys
 
 import pytest
 
-from handsandbox import app
+from handsandbox import app, config
 from handsandbox.depth import palm_size
 from handsandbox.types import CameraUnavailable
 from tools.make_demo_replay import make_frame, synth_session, write_demo
@@ -74,9 +75,13 @@ def test_calibration_screen_shows_error_then_retries():
 
 
 # ---- camera error path --------------------------------------------------
-def test_camera_unavailable_prints_message_and_exits_1(monkeypatch, capsys):
+def test_camera_unavailable_prints_message_and_exits_1(monkeypatch, capsys, tmp_path):
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"stub")
+    monkeypatch.setattr(config, "MODEL_PATH", str(model))
+
     class NoCamera:
-        def __init__(self, camera_index=0):
+        def __init__(self, camera_index=0, model_path=None):
             pass
 
         def start(self):
@@ -91,6 +96,126 @@ def test_camera_unavailable_prints_message_and_exits_1(monkeypatch, capsys):
         "No webcam found or it is in use by another app. "
         "Close other camera apps or pass --camera N."
     )
+
+
+class _MustNotOpen:
+    def __init__(self, *a, **k):
+        raise AssertionError("the camera must not be opened")
+
+
+def test_missing_model_tells_user_to_download_it(monkeypatch, capsys, tmp_path):
+    missing = str(tmp_path / "nope" / "hand_landmarker.task")
+    monkeypatch.setattr(config, "MODEL_PATH", missing)
+    monkeypatch.setattr(app, "HandTracker", _MustNotOpen)
+    assert app.main([]) == 1
+    out = capsys.readouterr().out
+    assert missing in out and "python tools/download_model.py" in out
+
+
+def test_other_start_failure_is_friendly(monkeypatch, capsys, tmp_path):
+    missing = str(tmp_path / "missing.npz")
+    assert app.main(["--replay", missing]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("Could not start replay") and "missing.npz" in out
+
+
+# ---- Sandbox wiring (no window: SceneView is stubbed) -------------------
+class _StubView:
+    def __init__(self, world):
+        self.messages = []
+
+    def sync_objects(self, world):
+        pass
+
+    def draw_hands(self, hands):
+        pass
+
+    def draw_shadows(self, hands, world):
+        pass
+
+    def set_highlight(self, ids):
+        pass
+
+    def show_message(self, text):
+        self.messages.append(text)
+
+    def set_hud(self, *a):
+        pass
+
+
+class _ListSource:
+    fps = 30.0
+
+    def __init__(self, frames):
+        self.frames, self.i = frames, 0
+
+    def latest(self):
+        return self.frames[self.i % len(self.frames)]
+
+
+@pytest.fixture
+def sandbox(monkeypatch):
+    import types
+
+    from handsandbox.gestures.classifier import RuleClassifier
+
+    monkeypatch.setitem(sys.modules, "handsandbox.scene", types.SimpleNamespace(SceneView=_StubView))
+    monkeypatch.setattr(app, "load_predictor", RuleClassifier)  # independent of any trained model
+    src = _ListSource(synth_session())
+    sb = app.Sandbox(src, app.Calibration(*app.DEFAULT_CALIBRATION), can_calibrate=True)
+    return sb, src
+
+
+def _play(sb, src, n):
+    for _ in range(n):
+        sb.tick(1 / 30)
+        src.i += 1
+
+
+def test_first_tick_does_not_spike_fps(sandbox):
+    sb, _ = sandbox
+    sb.tick(0.0)
+    assert sb.fps == 0.0
+
+
+def test_scripted_grab_then_calibration_drops_everything(sandbox):
+    sb, src = sandbox
+    _play(sb, src, 100)  # left fist closes on the cube at ~2.2-2.8 s
+    assert sb.grabs == 1 and sb.releases == 0
+    sb.start_calibration()
+    assert sb.releases == 1 and sb.hands == {}
+    assert sb.grab.highlighted() == {}
+
+
+def test_replay_loop_wrap_resets_hands_and_grabs(sandbox):
+    sb, src = sandbox
+    n = len(src.frames)
+    _play(sb, src, n)
+    builder, grab = sb.builder, sb.grab
+    _play(sb, src, 1)  # first frame of the next loop
+    assert sb.builder is not builder and sb.grab is not grab
+    assert set(sb.hands) == {"Left", "Right"}
+
+
+def test_calibration_save_failure_keeps_calibration(sandbox, monkeypatch):
+    sb, src = sandbox
+    cal = app.Calibration(300.0, 100.0)
+
+    class Done:
+        message = ""
+
+        def update(self, frames, dt):
+            return cal
+
+    def fail(path, c):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app, "save_calibration", fail)
+    sb.calib_screen = Done()
+    sb.tick(1 / 30)
+    assert sb.calibration is cal and sb.calib_screen is None
+    assert sb.builder.calibration is cal
+    assert any(m and "Could not save calibration" in m for m in sb.view.messages)
 
 
 # ---- windowed smoke runs (subprocess) -----------------------------------
@@ -110,7 +235,11 @@ def test_replay_smoke_exits_0(replay_file):
         timeout=180,
     )
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
-    assert "smoke:" in r.stdout and "-> exit 0" in r.stdout
+    line = next(ln for ln in r.stdout.splitlines() if ln.startswith("smoke:"))
+    print(line)  # FPS is reported, not asserted (machine dependent)
+    m = re.search(r"grabs (\d+), releases (\d+)\) -> exit 0", line)
+    assert m, line
+    assert int(m.group(1)) >= 1 and int(m.group(2)) >= 1, line
 
 
 @pytest.mark.slow

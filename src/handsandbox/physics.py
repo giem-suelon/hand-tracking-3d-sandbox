@@ -23,8 +23,10 @@ RESPAWN_Y = -1.0
 
 
 class _Body:
-    def __init__(self, np_: NodePath, node, radius, spawn, mass):
+    def __init__(self, np_: NodePath, node, radius, spawn, mass, kind, dims):
         self.np = np_
+        self.kind = kind  # "box" | "sphere" | "cylinder"
+        self.dims = dims  # add_* size arguments, see PhysicsWorld.shape_info
         self.node = node
         self.radius = radius
         self.spawn = spawn  # (x, y, z)
@@ -62,7 +64,7 @@ class PhysicsWorld:
             ((TABLE_X[0] + TABLE_X[1]) / 2, -0.05, (TABLE_Z[0] + TABLE_Z[1]) / 2),
         )
 
-    def _add_dynamic(self, shape, radius, pos, mass, name) -> int:
+    def _add_dynamic(self, shape, radius, pos, mass, name, dims) -> int:
         node = BulletRigidBodyNode(name)
         node.addShape(shape)
         node.setMass(mass)
@@ -74,21 +76,30 @@ class PhysicsWorld:
         path = self._attach(node, name, pos)
         oid = self._next_id
         self._next_id += 1
-        self._bodies[oid] = _Body(path, node, radius, tuple(float(v) for v in pos), mass)
+        self._bodies[oid] = _Body(
+            path, node, radius, tuple(float(v) for v in pos), mass, name, dims
+        )
         return oid
 
     def add_box(self, half_extents: tuple, pos: tuple, mass: float = 0.2) -> int:
         hx, hy, hz = half_extents
         shape = BulletBoxShape(Vec3(hx, hy, hz))
-        return self._add_dynamic(shape, math.sqrt(hx * hx + hy * hy + hz * hz), pos, mass, "box")
+        return self._add_dynamic(
+            shape, math.sqrt(hx * hx + hy * hy + hz * hz), pos, mass, "box",
+            (float(hx), float(hy), float(hz)),
+        )
 
     def add_sphere(self, radius: float, pos: tuple, mass: float = 0.1) -> int:
-        return self._add_dynamic(BulletSphereShape(radius), radius, pos, mass, "sphere")
+        return self._add_dynamic(
+            BulletSphereShape(radius), radius, pos, mass, "sphere", (float(radius),)
+        )
 
     def add_cylinder(self, radius: float, height: float, pos: tuple, mass: float = 0.15) -> int:
         shape = BulletCylinderShape(radius, height, YUp)
         r = math.sqrt(radius * radius + (height / 2) ** 2)
-        return self._add_dynamic(shape, r, pos, mass, "cylinder")
+        return self._add_dynamic(
+            shape, r, pos, mass, "cylinder", (float(radius), float(height))
+        )
 
     # ---- palms --------------------------------------------------------
     def set_palm(self, hand: str, pos: np.ndarray) -> None:
@@ -169,6 +180,15 @@ class PhysicsWorld:
             ObjectInfo(id=oid, pos=np.array(b.np.getPos(), dtype=float), radius=b.radius)
             for oid, b in self._bodies.items()
         ]
+
+    def shape_info(self, obj_id: int) -> tuple[str, tuple]:
+        """Kind and size of an object, as given to its add_* call.
+
+        ("box", (hx, hy, hz)) half extents; ("sphere", (radius,));
+        ("cylinder", (radius, height)) with the axis along y.
+        """
+        b = self._bodies[obj_id]
+        return b.kind, b.dims
 
     def pose(self, obj_id: int) -> tuple[np.ndarray, np.ndarray]:
         b = self._bodies[obj_id]

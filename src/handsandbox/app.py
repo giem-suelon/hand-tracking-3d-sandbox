@@ -10,11 +10,13 @@ the engine's main loop).
 from __future__ import annotations
 
 import argparse
+import os
 import time
 import traceback
 
 import numpy as np
 
+from handsandbox import config
 from handsandbox.config import CALIBRATION_PATH
 from handsandbox.depth import (
     Calibration,
@@ -33,6 +35,10 @@ from handsandbox.types import CameraUnavailable, Grab, HandFrame, HandState, Rel
 CAMERA_MESSAGE = (
     "No webcam found or it is in use by another app. "
     "Close other camera apps or pass --camera N."
+)
+MODEL_MESSAGE = (
+    "Hand-tracking model not found at {path}. "
+    "Download it with: python tools/download_model.py"
 )
 DEFAULT_CALIBRATION = (220.0, 90.0)  # near_size, far_size in px
 MAX_DT = 0.05  # s; longest step handed to physics after a stall
@@ -147,7 +153,7 @@ class Sandbox:
         if key == "escape":
             self.quit_requested = True
         elif key == "r":
-            self.world.reset()
+            self.world.reset()  # clears held objects; palms stay
             self.grab = GrabController()
         elif key == "c":
             if self.can_calibrate:
@@ -160,7 +166,7 @@ class Sandbox:
 
     def start_calibration(self) -> None:
         self.calib_screen = CalibrationScreen()
-        self._set_hands({})
+        self._drop_hands()
 
     # ---- frame ---------------------------------------------------------
     def tick(self, raw_dt: float) -> None:
@@ -174,12 +180,15 @@ class Sandbox:
         if self.calib_screen is not None:
             cal = self.calib_screen.update(frames, dt)
             if cal is not None:
-                save_calibration(CALIBRATION_PATH, cal)
                 self.calibration = cal
                 self.builder = HandStateBuilder(cal)
                 self.calib_screen = None
-                self.grab = GrabController()
-                self.flash("Calibration saved.")
+                self._drop_hands()
+                try:
+                    save_calibration(CALIBRATION_PATH, cal)
+                    self.flash("Calibration saved.")
+                except OSError as exc:
+                    self.flash(f"Could not save calibration ({exc}); using it for this session only.")
         elif self._is_new(frames):
             self._process(frames)
 
@@ -200,6 +209,7 @@ class Sandbox:
             t = min(f.timestamp for f in frames)
             if t < self._last_t:  # replay looped: timestamps went back in time
                 self.builder = HandStateBuilder(self.calibration)
+                self._drop_hands()
             self._last_t = max(f.timestamp for f in frames)
         return True
 
@@ -208,8 +218,14 @@ class Sandbox:
         for hand in hands.values():
             label, conf = self.predictor.predict(hand.world_landmarks, hand.handedness)
             hand.gesture, hand.confidence = label, float(conf)
-        events = self.grab.update(hands, self.world.objects())
-        self._set_hands(hands)
+        self._apply(hands, self.grab.update(hands, self.world.objects()))
+
+    def _apply(self, hands: dict[str, HandState], events: list) -> None:
+        """set_palm for present hands -> apply Grab/Release -> remove_palm for
+        vanished ones. Drops are explicit Release events, so this does not rely
+        on remove_palm releasing what a hand still holds."""
+        for name, hand in hands.items():
+            self.world.set_palm(name, hand.palm_pos)
         for ev in events:
             if isinstance(ev, Grab):
                 if self.world.hold(ev.hand, ev.obj_id):
@@ -217,15 +233,16 @@ class Sandbox:
             elif isinstance(ev, Release):
                 self.world.release(ev.obj_id, np.asarray(ev.velocity, dtype=float))
                 self.releases += 1
-
-    def _set_hands(self, hands: dict[str, HandState]) -> None:
-        """Present hands get a palm body; vanished hands lose it (and drop what they hold)."""
         for name in self.hands:
             if name not in hands:
                 self.world.remove_palm(name)
-        for name, hand in hands.items():
-            self.world.set_palm(name, hand.palm_pos)
         self.hands = hands
+
+    def _drop_hands(self) -> None:
+        """Release everything held, remove all palms and start a fresh
+        GrabController (which also clears the highlight)."""
+        self._apply({}, self.grab.update({}, self.world.objects()))
+        self.grab = GrabController()
 
     def _check_tracker(self) -> None:
         err = getattr(self.source, "error", None)
@@ -234,7 +251,7 @@ class Sandbox:
         if getattr(self.source, "alive", True):
             return
         self._tracker_error = f"Hand tracking stopped: {err}"
-        self._set_hands({})
+        self._drop_hands()
 
     def _render(self, raw_dt: float) -> None:
         view = self.view
@@ -286,11 +303,21 @@ def run(args: argparse.Namespace) -> int:
     elif args.recalibrate:
         calibration = None
 
-    source = ReplaySource(args.replay, loop=True) if replay else HandTracker(camera_index=args.camera)
+    if not replay and not os.path.exists(config.MODEL_PATH):
+        print(MODEL_MESSAGE.format(path=config.MODEL_PATH))
+        return 1
     try:
+        if replay:
+            source = ReplaySource(args.replay, loop=True)
+        else:
+            source = HandTracker(camera_index=args.camera, model_path=config.MODEL_PATH)
         source.start()
     except CameraUnavailable:
         print(CAMERA_MESSAGE)
+        return 1
+    except Exception as exc:  # unreadable replay, broken model file, ...
+        what = f"replay {args.replay}" if replay else "hand tracking"
+        print(f"Could not start {what}: {type(exc).__name__}: {exc}")
         return 1
 
     app = None
@@ -303,14 +330,15 @@ def run(args: argparse.Namespace) -> int:
         keys = Entity()
         keys.input = sandbox.on_key
 
-        start = last = time.perf_counter()
+        start = time.perf_counter()
+        last = None  # first tick gets dt 0: no physics advance, no FPS sample
         frames = 0
         while not sandbox.quit_requested:
             now = time.perf_counter()
             if args.smoke is not None and now - start >= args.smoke:
                 break
             try:
-                sandbox.tick(now - last)
+                sandbox.tick(0.0 if last is None else now - last)
             except Exception:
                 if args.smoke is None:
                     raise

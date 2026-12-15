@@ -140,3 +140,19 @@ def test_hold_returns_false_without_palm_or_object():
     assert w.hold("Left", oid) is False
     w.set_palm("Left", np.zeros(3))
     assert w.hold("Left", 99) is False
+
+
+def test_shape_info_reports_kind_and_size():
+    w = PhysicsWorld()
+    b = w.add_box((0.04, 0.05, 0.06), (0, 0.1, 0))
+    s = w.add_sphere(0.03, (0.2, 0.1, 0))
+    c = w.add_cylinder(0.035, 0.1, (-0.2, 0.1, 0))
+    assert w.shape_info(b) == ("box", (0.04, 0.05, 0.06))
+    assert w.shape_info(s) == ("sphere", (0.03,))
+    assert w.shape_info(c) == ("cylinder", (0.035, 0.1))
+
+
+def test_shape_info_covers_default_scene():
+    w = PhysicsWorld()
+    kinds = [w.shape_info(i)[0] for i in default_scene(w)]
+    assert kinds == ["box"] * 4 + ["sphere"] * 4 + ["cylinder"] * 2
