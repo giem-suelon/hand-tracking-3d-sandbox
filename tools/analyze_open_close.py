@@ -85,22 +85,38 @@ def analyze(path: str, first_person: bool = True) -> dict:
     # The hand being tested is the label whose finger bend varies most (the
     # other hand may be resting in view).
     bends: dict[str, list[float]] = {}
+    wrist_u: dict[str, list[float]] = {}
     for hands in frames:
         for h in hands:
             bends.setdefault(h.handedness, []).append(curl_of(h.world_landmarks))
+            wrist_u.setdefault(h.handedness, []).append(float(h.image_landmarks[0, 0]))
     if not bends:
         raise SystemExit("No hands in this recording.")
     label = max(bends, key=lambda k: float(np.std(bends[k])) if len(bends[k]) > 5 else -1.0)
     builder = HandStateBuilder(cal, first_person)  # fed all hands, like the app
     rows = []
+    # Follow the tested hand by position, not by label: MediaPipe can swap
+    # Left/Right while a hand rotates (the app matches by position too).
+    prev = None
     for hands in frames:
         out = builder.update(hands)
-        hand = next((h for h in hands if h.handedness == label), None)
-        if hand is None:
+        if not hands:
             continue
-        state = out.get(label)
-        if state is not None and state.lost_for > 0:
-            state = None
+        if prev is None:  # start on the hand nearest where this label usually is
+            home = float(np.median(wrist_u[label]))
+            hand = min(hands, key=lambda h: abs(float(h.image_landmarks[0, 0]) - home))
+            if abs(float(hand.image_landmarks[0, 0]) - home) > 0.15:
+                continue
+        else:
+            hand = min(hands, key=lambda h: float(np.linalg.norm(h.image_landmarks[0, :2] - prev)))
+            if float(np.linalg.norm(hand.image_landmarks[0, :2] - prev)) > 0.25:
+                continue  # tested hand not seen this frame
+        prev = hand.image_landmarks[0, :2].copy()
+        state = min(
+            (st for st in out.values() if st.lost_for == 0),
+            key=lambda st: float(np.linalg.norm(st.palm_pos[:2] - builder._raw_palm(hand)[:2])),
+            default=None,
+        )
         w, h = hand.image_size
         img = hand.image_landmarks[:, :2] * np.array([w, h])
         wld = hand.world_landmarks[list(RIGID_PALM), :2]
@@ -211,11 +227,20 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("path", nargs="?", help="session .npz (default: newest in recordings/)")
     ap.add_argument("--overview", action="store_true", help="analyse with overview (mirror) depth")
+    ap.add_argument("--from", dest="t0", type=float, default=None, help="only seconds >= this")
+    ap.add_argument("--to", dest="t1", type=float, default=None, help="only seconds < this")
     args = ap.parse_args()
     path = args.path or newest_recording()
     if path is None:
         raise SystemExit("No recording found. Run:  python tools/record_session.py")
     d = analyze(path, first_person=not args.overview)
+    if args.t0 is not None or args.t1 is not None:
+        m = (d["t"] >= (args.t0 or 0.0)) & (d["t"] < (args.t1 if args.t1 is not None else np.inf))
+        for k, v in list(d.items()):
+            if isinstance(v, np.ndarray) and v.shape == m.shape:
+                d[k] = v[m]
+        if m.sum() < 20:
+            raise SystemExit("Fewer than 20 frames in that time range.")
     lines = [f"Recording: {os.path.basename(path)}"] + report(d)
     out = os.path.splitext(path)[0] + "_open_close.png"
     plot(d, out)
