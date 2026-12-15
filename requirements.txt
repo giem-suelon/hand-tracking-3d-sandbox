@@ -1,0 +1,8 @@
+mediapipe
+opencv-python
+ursina
+numpy
+scikit-learn
+joblib
+matplotlib
+pytest

@@ -1,0 +1,33 @@
+# Python / environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+credentials*.json
+token*.json
+client_secret*.json
+secrets*.json
+
+# Editors
+.idea/
+.vscode/
+
+# Local-only artifacts
+models/*.task
+calibration.json
+data/raw/
+recordings/
+
+# Workflow scratch / tool state
+.superpowers/
+.claude-flow/
+.swarm/

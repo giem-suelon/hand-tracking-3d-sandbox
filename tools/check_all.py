@@ -1,0 +1,54 @@
+"""Re-check everything. Run anytime something seems broken, and before pushing.
+
+    python tools/check_all.py
+
+Prints one PASS/FAIL line per check and exits non-zero if any check fails.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PY = sys.executable
+
+
+def run(name: str, cmd: list[str], timeout: int = 600) -> bool:
+    try:
+        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+        ok = r.returncode == 0
+        tail = (r.stdout + r.stderr).strip().splitlines()[-15:]
+    except subprocess.TimeoutExpired:
+        ok, tail = False, [f"timed out after {timeout}s"]
+    print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    if not ok:
+        for line in tail:
+            print(f"      {line}")
+    return ok
+
+
+def main() -> int:
+    results = [
+        run("unit tests", [PY, "-m", "pytest", "-q"]),
+        run("secret scan (all tracked files)", [PY, "tools/check_secrets.py", "--all"]),
+    ]
+    recordings = sorted((ROOT / "recordings").glob("*.npz"))
+    if (ROOT / "src/handsandbox/app.py").exists() and recordings:
+        results.append(
+            run(
+                "replay smoke test",
+                [PY, "-m", "handsandbox", "--replay", str(recordings[-1]), "--smoke", "5"],
+                timeout=120,
+            )
+        )
+    else:
+        print("SKIP  replay smoke test (needs app + a recording in recordings/)")
+    failed = results.count(False)
+    print(f"\n{len(results) - failed}/{len(results)} checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
