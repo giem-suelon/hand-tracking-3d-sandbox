@@ -143,11 +143,12 @@ class Sandbox:
         self.predictor_name = "trained" if isinstance(self.predictor, TrainedClassifier) else "rules"
         self.grab = GrabController()
         self.calibration = calibration
-        self.builder = HandStateBuilder(calibration) if calibration is not None else None
+        self.first_person = True  # F toggles first person / overview
+        self.builder = HandStateBuilder(calibration, self.first_person) if calibration is not None else None
         self.calib_screen: CalibrationScreen | None = None if calibration is not None else CalibrationScreen()
         self.hands: dict[str, HandState] = {}
         self._preview_hands: dict[str, HandState] = {}  # drawn during calibration
-        self._preview_builder = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION))
+        self._preview_builder = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION), self.first_person)
         self._palms: set[str] = set()  # hands with a palm body in the world
         self.latency_ms = 0.0  # camera-to-screen, smoothed
         self._pending_capture: float | None = None  # perf_counter capture time awaiting display
@@ -171,6 +172,8 @@ class Sandbox:
         elif key == "r":
             self.world.reset()  # clears held objects; palms stay
             self.grab = GrabController()
+        elif key == "f":
+            self.set_first_person(not self.first_person)
         elif key == "v":
             self.show_camera = not self.show_camera
             self._preview_id = None
@@ -180,12 +183,24 @@ class Sandbox:
             else:
                 self.flash("Calibration needs the webcam (not available in replay).")
 
+    def set_first_person(self, on: bool) -> None:
+        """Switch camera view. Depth runs the other way in first person, so
+        held objects are let go (gently) and hand tracks restart: the jump
+        must not read as a throw."""
+        self.first_person = on
+        self.view.set_view(on)
+        self._drop_hands()
+        if self.builder is not None:
+            self.builder = HandStateBuilder(self.builder.calibration, on)
+        self._preview_builder = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION), on)
+        self.flash("First-person view" if on else "Overview")
+
     def flash(self, text: str, seconds: float = FLASH_SECONDS) -> None:
         self._flash, self._flash_left = text, seconds
 
     def start_calibration(self) -> None:
         self.calib_screen = CalibrationScreen()
-        self._preview_builder = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION))
+        self._preview_builder = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION), self.first_person)
         self._drop_hands()
 
     # ---- frame ---------------------------------------------------------
@@ -205,7 +220,7 @@ class Sandbox:
             cal = self.calib_screen.update(frames, dt)
             if cal is not None:
                 self.calibration = cal
-                self.builder = HandStateBuilder(cal)
+                self.builder = HandStateBuilder(cal, self.first_person)
                 self.calib_screen = None
                 self._preview_hands = {}
                 self._drop_hands()
@@ -240,7 +255,7 @@ class Sandbox:
         if frames:
             t = min(f.timestamp for f in frames)
             if t < self._last_t:  # replay looped: timestamps went back in time
-                self.builder = HandStateBuilder(self.calibration)
+                self.builder = HandStateBuilder(self.calibration, self.first_person)
                 self._drop_hands()
             self._last_t = max(f.timestamp for f in frames)
         return True

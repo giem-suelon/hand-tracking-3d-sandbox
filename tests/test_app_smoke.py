@@ -127,6 +127,9 @@ class _StubView:
         self.hud = None
         self.previews = []
 
+    def set_view(self, first_person):
+        self.first_person = first_person
+
     def set_preview(self, image):
         self.previews.append(None if image is None else image.shape)
 
@@ -450,3 +453,20 @@ def test_replay_without_camera_image_hides_preview(sandbox):
     sb, _ = sandbox  # _ListSource has no latest_frame
     sb.tick(1 / 30)
     assert sb.view.previews[-1] is None
+
+
+def test_f_switches_view_and_depth_direction_and_lets_go(sandbox):
+    sb, src = sandbox
+    assert sb.first_person and sb.builder.first_person  # default
+    for _ in range(300):  # play the scripted session until something is held
+        _play(sb, src, 1)
+        if sb.world._held:
+            break
+    assert sb.world._held, "scripted session never grabbed in first person"
+    sb.on_key("f")
+    assert not sb.first_person
+    assert sb.view.first_person is False
+    assert sb.builder.first_person is False
+    assert not sb.world._held  # switching must not carry (or fling) objects
+    sb.on_key("f")
+    assert sb.first_person and sb.view.first_person and sb.builder.first_person

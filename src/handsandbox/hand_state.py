@@ -6,7 +6,7 @@ from collections import deque
 
 import numpy as np
 
-from handsandbox.config import HAND_SCALE, HAND_Y, JUMP_RESET, TABLE_X, VELOCITY_WINDOW
+from handsandbox.config import HAND_SCALE, HAND_Y, JUMP_RESET, TABLE_X, TABLE_Z, VELOCITY_WINDOW
 from handsandbox.depth import Calibration, palm_size, size_to_depth
 from handsandbox.filters import OneEuroFilter
 from handsandbox.types import HandFrame, HandState
@@ -71,8 +71,14 @@ class HandStateBuilder:
     with both labels taken it is dropped. Tracks with no detection are deleted.
     """
 
-    def __init__(self, calibration: Calibration):
+    def __init__(self, calibration: Calibration, first_person: bool = False):
         self.calibration = calibration
+        # Mirror view (False): moving a hand toward the webcam brings it toward
+        # the viewer, like a mirror. First person (True): reaching toward the
+        # screen reaches into the scene, so depth and the hand's own front-back
+        # shape are reversed (with the selfie x-flip this is the hand seen
+        # from behind, i.e. through your own eyes).
+        self.first_person = first_person
         self._tracks: dict[str, _HandTrack] = {}
 
     def _raw_palm(self, frame: HandFrame) -> np.ndarray:
@@ -82,6 +88,8 @@ class HandStateBuilder:
         x = TABLE_X[0] + u * (TABLE_X[1] - TABLE_X[0])
         y = HAND_Y[1] - v * (HAND_Y[1] - HAND_Y[0])
         z = size_to_depth(palm_size(frame), self.calibration)
+        if self.first_person:
+            z = TABLE_Z[0] + TABLE_Z[1] - z
         return np.array([x, y, z])
 
     def _assign(self, dets: list[tuple[HandFrame, np.ndarray]]) -> list[tuple[str, HandFrame, np.ndarray, bool]]:
@@ -144,6 +152,8 @@ class HandStateBuilder:
             world = np.asarray(frame.world_landmarks, dtype=float)
             rel = world - world[list(PALM_INDICES)].mean(axis=0)
             rel[:, 1] = -rel[:, 1]  # MediaPipe y points down
+            if self.first_person:
+                rel[:, 2] = -rel[:, 2]
             rel = tr.joints(t, rel * HAND_SCALE)
             out[label] = HandState(
                 handedness=label,

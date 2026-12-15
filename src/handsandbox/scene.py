@@ -39,8 +39,13 @@ BONES = (
 
 JOINT_RADIUS = 0.009
 BONE_RADIUS = 0.005
+# Overview: across the table, looking down at the whole scene.
 CAMERA_PITCH = 35.0  # degrees below horizontal
 CAMERA_DISTANCE = 1.45  # metres from the table centre
+# First person: eyes just behind the near table edge (z = TABLE_Z[0]).
+FP_EYE = (0.0, 0.45, -0.75)
+FP_PITCH = 22.0
+FP_FOV = 90  # horizontal degrees (Ursina), ~58 vertical at 16:9
 SHADOW_FADE_HEIGHT = 0.6  # at this height a shadow has shrunk to its minimum
 
 HAND_COLORS = {"Left": color.rgb32(70, 150, 255), "Right": color.rgb32(255, 140, 60)}
@@ -117,19 +122,9 @@ class SceneView:
         if getattr(window, "editor_ui", None) is not None:
             window.editor_ui.enabled = False
 
-        # Camera above and in front of the table (z < 0 is nearest the viewer),
-        # pitched CAMERA_PITCH degrees down towards the table centre.
+        self.set_view(first_person=True)
         cx = (TABLE_X[0] + TABLE_X[1]) / 2
         cz = (TABLE_Z[0] + TABLE_Z[1]) / 2
-        pitch = math.radians(CAMERA_PITCH)
-        camera.position = (
-            cx,
-            0.1 + CAMERA_DISTANCE * math.sin(pitch),
-            cz - CAMERA_DISTANCE * math.cos(pitch),
-        )
-        camera.rotation = (CAMERA_PITCH, 0, 0)
-        camera.fov = 50
-        camera.clip_plane_near = 0.02
 
         # Lighting: soft ambient plus one key light from above-front-left.
         # Contact shadows are the hand-drawn discs below, so no shadow maps.
@@ -193,6 +188,28 @@ class SceneView:
         self._preview_tex: PandaTexture | None = None
         self.preview = Entity(parent=camera.ui, model="quad", enabled=False)
         self.sync_objects(world)
+
+    # ---- camera --------------------------------------------------------
+    def set_view(self, first_person: bool) -> None:
+        """First person: eye level at your edge of the table. Otherwise the
+        overview: above and in front of the table (z < 0 is nearest the
+        viewer), pitched CAMERA_PITCH degrees down towards the table centre."""
+        camera.clip_plane_near = 0.02
+        if first_person:
+            camera.position = FP_EYE
+            camera.rotation = (FP_PITCH, 0, 0)
+            camera.fov = FP_FOV
+            return
+        cx = (TABLE_X[0] + TABLE_X[1]) / 2
+        cz = (TABLE_Z[0] + TABLE_Z[1]) / 2
+        pitch = math.radians(CAMERA_PITCH)
+        camera.position = (
+            cx,
+            0.1 + CAMERA_DISTANCE * math.sin(pitch),
+            cz - CAMERA_DISTANCE * math.cos(pitch),
+        )
+        camera.rotation = (CAMERA_PITCH, 0, 0)
+        camera.fov = 50
 
     # ---- objects -------------------------------------------------------
     def sync_objects(self, world: PhysicsWorld) -> None:
@@ -271,7 +288,7 @@ class SceneView:
         self._set_text(
             self.hud,
             f"FPS {fps:5.1f}\nDetection {detection_fps:5.1f}\nLatency {latency}\n"
-            f"Gestures: {predictor}\nR reset  C calibrate  V camera  Esc quit",
+            f"Gestures: {predictor}\nR reset  C calibrate  V camera  F view  Esc quit",
         )
 
     PREVIEW_HEIGHT = 0.34  # fraction of the window height

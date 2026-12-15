@@ -85,6 +85,7 @@ camera, then as far back as is comfortable.
 | R | reset the scene |
 | C | recalibrate depth |
 | V | show or hide the camera preview (your image with the detected hand skeleton, bottom-right) |
+| F | switch between first-person view (default: reaching toward the screen reaches into the scene) and the overview from across the table (mirror-like depth) |
 | Esc | quit |
 
 Options:

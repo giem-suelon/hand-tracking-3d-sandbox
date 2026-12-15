@@ -204,3 +204,18 @@ def test_two_hands_swapped_labels_keep_tracks():
     assert set(out) == {"Left", "Right"}
     assert out["Left"].palm_pos[0] < out["Right"].palm_pos[0]
     assert out["Left"].handedness == "Left" and out["Right"].handedness == "Right"
+
+
+def test_first_person_reverses_depth_and_hand_shape():
+    from handsandbox.config import TABLE_Z
+
+    big = make_frame(0.5, 0.5, spread=0.2)  # large palm = close to the webcam
+    mirror = HandStateBuilder(CAL).update([big])["Right"]
+    fp = HandStateBuilder(CAL, first_person=True).update([big])["Right"]
+    assert np.isclose(mirror.palm_pos[2] + fp.palm_pos[2], TABLE_Z[0] + TABLE_Z[1])
+    # reaching toward the screen goes away from the viewer in first person
+    assert fp.palm_pos[2] > mirror.palm_pos[2]
+    rel_m = mirror.joints - mirror.palm_pos
+    rel_f = fp.joints - fp.palm_pos
+    assert np.allclose(rel_m[:, :2], rel_f[:, :2])
+    assert np.allclose(rel_m[:, 2], -rel_f[:, 2])
