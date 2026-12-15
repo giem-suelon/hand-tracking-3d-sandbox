@@ -159,3 +159,20 @@ def test_install_hooks_writes_pre_push_range_scan(tmp_path):
     pre_push = (tmp_path / "pre-push").read_text(encoding="utf-8")
     assert "--pre-push" in pre_push and "--all" in pre_push
     assert "check_secrets.py" in (tmp_path / "pre-commit").read_text(encoding="utf-8")
+
+
+def test_pre_push_scans_non_ascii_paths(repo):
+    (repo / "base.txt").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    f = repo / "café.txt"
+    f.write_text(KEY_LINE, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add key")
+    f.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "remove key")
+    head = _git(repo, "rev-parse", "HEAD")
+    r = _scan(repo, "--pre-push", stdin=f"refs/heads/main {head} refs/heads/main {base}\n")
+    assert r.returncode == 1 and "café.txt" in r.stdout

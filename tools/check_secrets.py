@@ -192,7 +192,7 @@ def scan_push(stdin_text: str) -> list[tuple[str, int, str]]:
             rng = [local_sha, "--not", "--remotes"]
         else:
             rng = [f"{remote_sha}..{local_sha}"]
-        log = _git(["log", "-p", "--no-color", "--no-ext-diff", "--format=commit:%H", *rng])
+        log = _git(["-c", "core.quotepath=off", "log", "-p", "--no-color", "--no-ext-diff", "--format=commit:%H", *rng])
         hits += _diff_hits(log)
     return hits
 
