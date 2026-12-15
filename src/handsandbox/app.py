@@ -1,0 +1,347 @@
+"""Application loop: tracker -> hand states -> gestures -> grabs -> physics -> scene.
+
+    python -m handsandbox [--replay PATH] [--camera N] [--recalibrate] [--smoke SECONDS]
+
+The Ursina window is driven by calling ``app.step()`` ourselves, so the loop,
+its exit code and shutdown stay under our control (no ``sys.exit`` from inside
+the engine's main loop).
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+import traceback
+
+import numpy as np
+
+from handsandbox.config import CALIBRATION_PATH
+from handsandbox.depth import (
+    Calibration,
+    CalibrationError,
+    load_calibration,
+    make_calibration,
+    palm_size,
+    save_calibration,
+)
+from handsandbox.gestures.classifier import TrainedClassifier, load_predictor
+from handsandbox.hand_state import HandStateBuilder
+from handsandbox.interaction import GrabController
+from handsandbox.tracking import HandTracker, ReplaySource
+from handsandbox.types import CameraUnavailable, Grab, HandFrame, HandState, Release
+
+CAMERA_MESSAGE = (
+    "No webcam found or it is in use by another app. "
+    "Close other camera apps or pass --camera N."
+)
+DEFAULT_CALIBRATION = (220.0, 90.0)  # near_size, far_size in px
+MAX_DT = 0.05  # s; longest step handed to physics after a stall
+HUD_INTERVAL = 0.25  # s between HUD text refreshes
+FLASH_SECONDS = 3.0
+
+
+# ---------------------------------------------------------------------------
+# Calibration screen (engine-free state machine; SceneView shows its message)
+# ---------------------------------------------------------------------------
+class CalibrationScreen:
+    """Near pose then far pose, ``seconds`` of palm_size samples each.
+
+    Each pose starts with a short ``settle`` pause so the user can move into
+    position; samples are collected only while a hand is visible. On
+    CalibrationError the reason is shown for ``error_seconds``, then it restarts.
+    """
+
+    PROMPTS = {
+        "near": "Hold your open hand close to the camera",
+        "far": "Now hold it as far back as is comfortable",
+    }
+
+    def __init__(self, seconds: float = 2.0, settle: float = 1.5, error_seconds: float = 4.0):
+        self.seconds = seconds
+        self.settle = settle
+        self.error_seconds = error_seconds
+        self.reset()
+
+    def reset(self) -> None:
+        self.phase = "near"
+        self.samples: dict[str, list[float]] = {"near": [], "far": []}
+        self._elapsed = 0.0
+        self._collected = 0.0
+        self._seen_hand = False
+        self.error: str | None = None
+        self._error_left = 0.0
+
+    def update(self, frames: list[HandFrame], dt: float) -> Calibration | None:
+        if self.error is not None:
+            self._error_left -= dt
+            if self._error_left <= 0:
+                self.reset()
+            return None
+        self._elapsed += dt
+        self._seen_hand = bool(frames)
+        if self._elapsed < self.settle or not frames:
+            return None
+        self.samples[self.phase].append(max(palm_size(f) for f in frames))
+        self._collected += dt
+        if self._collected < self.seconds:
+            return None
+        if self.phase == "near":
+            self.phase = "far"
+            self._elapsed = self._collected = 0.0
+            return None
+        try:
+            return make_calibration(self.samples["near"], self.samples["far"])
+        except CalibrationError as exc:
+            self.error = str(exc)
+            self._error_left = self.error_seconds
+            return None
+
+    @property
+    def message(self) -> str:
+        if self.error is not None:
+            return f"Calibration failed: {self.error}\nLet's try again."
+        prompt = self.PROMPTS[self.phase]
+        if self._elapsed < self.settle:
+            return f"{prompt}\n(get ready...)"
+        if not self._seen_hand:
+            return f"{prompt}\n(no hand detected)"
+        left = max(0.0, self.seconds - self._collected)
+        return f"{prompt}\nhold still... {left:.1f}s"
+
+
+# ---------------------------------------------------------------------------
+# Per-frame wiring
+# ---------------------------------------------------------------------------
+class Sandbox:
+    """Owns the pipeline objects and advances them one rendered frame at a time."""
+
+    def __init__(self, source, calibration: Calibration | None, *, can_calibrate: bool):
+        from handsandbox.physics import PhysicsWorld, default_scene
+        from handsandbox.scene import SceneView
+
+        self.source = source
+        self.can_calibrate = can_calibrate
+        self.world = PhysicsWorld()
+        default_scene(self.world)
+        self.view = SceneView(self.world)
+        self.predictor = load_predictor()
+        self.predictor_name = "trained" if isinstance(self.predictor, TrainedClassifier) else "rules"
+        self.grab = GrabController()
+        self.calibration = calibration
+        self.builder = HandStateBuilder(calibration) if calibration is not None else None
+        self.calib_screen: CalibrationScreen | None = None if calibration is not None else CalibrationScreen()
+        self.hands: dict[str, HandState] = {}
+        self.quit_requested = False
+        self.grabs = 0
+        self.releases = 0
+        self.fps = 0.0
+        self._last_key: tuple | None = None
+        self._last_t = -float("inf")
+        self._hud_timer = 0.0
+        self._flash: str | None = None
+        self._flash_left = 0.0
+        self._tracker_error: str | None = None
+
+    # ---- input ---------------------------------------------------------
+    def on_key(self, key: str) -> None:
+        if key == "escape":
+            self.quit_requested = True
+        elif key == "r":
+            self.world.reset()
+            self.grab = GrabController()
+        elif key == "c":
+            if self.can_calibrate:
+                self.start_calibration()
+            else:
+                self.flash("Calibration needs the webcam (not available in replay).")
+
+    def flash(self, text: str, seconds: float = FLASH_SECONDS) -> None:
+        self._flash, self._flash_left = text, seconds
+
+    def start_calibration(self) -> None:
+        self.calib_screen = CalibrationScreen()
+        self._set_hands({})
+
+    # ---- frame ---------------------------------------------------------
+    def tick(self, raw_dt: float) -> None:
+        dt = min(max(raw_dt, 0.0), MAX_DT)
+        if raw_dt > 0:
+            inst = 1.0 / raw_dt
+            self.fps = inst if self.fps == 0.0 else 0.9 * self.fps + 0.1 * inst
+        self._check_tracker()
+        frames = self.source.latest()
+
+        if self.calib_screen is not None:
+            cal = self.calib_screen.update(frames, dt)
+            if cal is not None:
+                save_calibration(CALIBRATION_PATH, cal)
+                self.calibration = cal
+                self.builder = HandStateBuilder(cal)
+                self.calib_screen = None
+                self.grab = GrabController()
+                self.flash("Calibration saved.")
+        elif self._is_new(frames):
+            self._process(frames)
+
+        self.world.step(dt)
+        self._render(raw_dt)
+
+    def _is_new(self, frames: list[HandFrame]) -> bool:
+        """True when the source published a different detection than last frame.
+
+        The renderer runs faster than detection; re-feeding the same frame
+        would count toward HOLD_FRAMES and stall the filters.
+        """
+        key = tuple((f.timestamp, f.handedness) for f in frames)
+        if key == self._last_key:
+            return False
+        self._last_key = key
+        if frames:
+            t = min(f.timestamp for f in frames)
+            if t < self._last_t:  # replay looped: timestamps went back in time
+                self.builder = HandStateBuilder(self.calibration)
+            self._last_t = max(f.timestamp for f in frames)
+        return True
+
+    def _process(self, frames: list[HandFrame]) -> None:
+        hands = self.builder.update(frames)
+        for hand in hands.values():
+            label, conf = self.predictor.predict(hand.world_landmarks, hand.handedness)
+            hand.gesture, hand.confidence = label, float(conf)
+        events = self.grab.update(hands, self.world.objects())
+        self._set_hands(hands)
+        for ev in events:
+            if isinstance(ev, Grab):
+                if self.world.hold(ev.hand, ev.obj_id):
+                    self.grabs += 1
+            elif isinstance(ev, Release):
+                self.world.release(ev.obj_id, np.asarray(ev.velocity, dtype=float))
+                self.releases += 1
+
+    def _set_hands(self, hands: dict[str, HandState]) -> None:
+        """Present hands get a palm body; vanished hands lose it (and drop what they hold)."""
+        for name in self.hands:
+            if name not in hands:
+                self.world.remove_palm(name)
+        for name, hand in hands.items():
+            self.world.set_palm(name, hand.palm_pos)
+        self.hands = hands
+
+    def _check_tracker(self) -> None:
+        err = getattr(self.source, "error", None)
+        if err is None or self._tracker_error is not None:
+            return
+        if getattr(self.source, "alive", True):
+            return
+        self._tracker_error = f"Hand tracking stopped: {err}"
+        self._set_hands({})
+
+    def _render(self, raw_dt: float) -> None:
+        view = self.view
+        view.sync_objects(self.world)
+        view.draw_hands(self.hands)
+        view.draw_shadows(self.hands, self.world)
+        view.set_highlight(self.grab.highlighted().values())
+
+        if self._flash is not None:
+            self._flash_left -= raw_dt
+            if self._flash_left <= 0:
+                self._flash = None
+        if self._tracker_error is not None:
+            view.show_message(self._tracker_error)
+        elif self.calib_screen is not None:
+            view.show_message(self.calib_screen.message)
+        else:
+            view.show_message(self._flash)
+
+        self._hud_timer -= raw_dt
+        if self._hud_timer <= 0:
+            self._hud_timer = HUD_INTERVAL
+            view.set_hud(self.fps, float(getattr(self.source, "fps", 0.0)), self.predictor_name)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="python -m handsandbox", description=__doc__.splitlines()[0])
+    p.add_argument("--replay", metavar="PATH", help="play a recorded session instead of the webcam")
+    p.add_argument("--camera", type=int, default=0, metavar="N", help="webcam index (default 0)")
+    p.add_argument("--recalibrate", action="store_true", help="run the depth calibration screen")
+    p.add_argument(
+        "--smoke",
+        type=float,
+        metavar="SECONDS",
+        help="run for SECONDS then exit 0, or 1 if the loop raised",
+    )
+    return p.parse_args(argv)
+
+
+def run(args: argparse.Namespace) -> int:
+    replay = args.replay is not None
+    calibration = load_calibration(CALIBRATION_PATH)
+    if replay or args.smoke is not None:
+        if calibration is None:
+            calibration = Calibration(*DEFAULT_CALIBRATION)
+    elif args.recalibrate:
+        calibration = None
+
+    source = ReplaySource(args.replay, loop=True) if replay else HandTracker(camera_index=args.camera)
+    try:
+        source.start()
+    except CameraUnavailable:
+        print(CAMERA_MESSAGE)
+        return 1
+
+    app = None
+    exit_code = 0
+    try:
+        from ursina import Entity, Ursina
+
+        app = Ursina(title="Hand Tracking 3D Sandbox", borderless=False, size=(1280, 720))
+        sandbox = Sandbox(source, calibration, can_calibrate=not replay)
+        keys = Entity()
+        keys.input = sandbox.on_key
+
+        start = last = time.perf_counter()
+        frames = 0
+        while not sandbox.quit_requested:
+            now = time.perf_counter()
+            if args.smoke is not None and now - start >= args.smoke:
+                break
+            try:
+                sandbox.tick(now - last)
+            except Exception:
+                if args.smoke is None:
+                    raise
+                traceback.print_exc()
+                exit_code = 1
+                break
+            last = now
+            try:
+                app.step()
+            except SystemExit:  # window closed / application.quit()
+                break
+            frames += 1
+
+        if args.smoke is not None:
+            elapsed = time.perf_counter() - start
+            print(
+                f"smoke: {frames} frames in {elapsed:.1f}s "
+                f"(mean {frames / max(elapsed, 1e-9):.1f} FPS, HUD FPS {sandbox.fps:.1f}, "
+                f"detection {float(getattr(source, 'fps', 0.0)):.1f}, "
+                f"gestures {sandbox.predictor_name}, grabs {sandbox.grabs}, "
+                f"releases {sandbox.releases}) -> exit {exit_code}"
+            )
+    finally:
+        source.stop()
+        if app is not None:
+            try:
+                app.destroy()
+            except Exception:
+                pass
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    return run(parse_args(argv))

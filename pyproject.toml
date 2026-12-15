@@ -8,3 +8,6 @@ license = { text = "MIT" }
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+markers = [
+    "slow: opens a window / runs the app in a subprocess (deselect with -m 'not slow')",
+]
