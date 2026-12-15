@@ -1,0 +1,277 @@
+"""Hand tracking: webcam thread + MediaPipe HandLandmarker, plus session replay.
+
+No engine (ursina/panda3d) imports here. Camera images are never written to disk.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+import numpy as np
+
+from handsandbox.config import MODEL_PATH
+from handsandbox.types import CameraUnavailable, HandFrame
+
+__all__ = [
+    "CameraUnavailable",
+    "HandFrame",
+    "HandTracker",
+    "ReplaySource",
+    "save_session",
+    "load_session",
+]
+
+_FIRST_FRAME_TIMEOUT = 3.0
+
+
+class HandTracker:
+    """Reads the webcam on a thread and publishes the latest detected hands."""
+
+    def __init__(
+        self,
+        camera_index: int = 0,
+        model_path: str = MODEL_PATH,
+        num_hands: int = 2,
+        width: int = 640,
+        height: int = 480,
+    ) -> None:
+        self.camera_index = camera_index
+        self.model_path = model_path
+        self.num_hands = num_hands
+        self.width = width
+        self.height = height
+        self.fps = 0.0
+        self._lock = threading.Lock()
+        self._latest: list[HandFrame] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._cap = None
+        self._landmarker = None
+
+    def start(self) -> None:
+        import cv2
+
+        backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+        cap = cv2.VideoCapture(self.camera_index, backend)
+        if not cap.isOpened():
+            cap.release()
+            raise CameraUnavailable(f"cannot open camera {self.camera_index}")
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+
+        first = None
+        deadline = time.monotonic() + _FIRST_FRAME_TIMEOUT
+        while time.monotonic() < deadline:
+            ok, img = cap.read()
+            if ok and img is not None:
+                first = img
+                break
+            time.sleep(0.01)
+        if first is None:
+            cap.release()
+            raise CameraUnavailable(f"camera {self.camera_index} returned no frame")
+
+        try:
+            self._landmarker = self._make_landmarker()
+        except Exception:
+            cap.release()
+            raise
+        self._cap = cap
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, args=(first,), name="HandTracker", daemon=True
+        )
+        self._thread.start()
+
+    def _make_landmarker(self):
+        import mediapipe as mp
+        from mediapipe.tasks.python import BaseOptions, vision
+
+        options = vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=self.model_path),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=self.num_hands,
+        )
+        self._mp = mp
+        return vision.HandLandmarker.create_from_options(options)
+
+    def _run(self, first) -> None:
+        import cv2
+
+        mp = self._mp
+        last_ms = -1
+        ema = 0.0
+        last_t = None
+        img = first
+        while not self._stop.is_set():
+            if img is None:
+                ok, img = self._cap.read()
+                if not ok or img is None:
+                    time.sleep(0.005)
+                    img = None
+                    continue
+            frame = cv2.flip(img, 1)  # selfie view
+            img = None
+            h, w = frame.shape[:2]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            now = time.monotonic()
+            ms = max(int(now * 1000), last_ms + 1)
+            last_ms = ms
+            result = self._landmarker.detect_for_video(
+                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ms
+            )
+            hands = []
+            for i, lms in enumerate(result.hand_landmarks):
+                world = result.hand_world_landmarks[i]
+                hands.append(
+                    HandFrame(
+                        timestamp=now,
+                        # Image was mirrored before detection, which is the
+                        # input MediaPipe's handedness label assumes, so the
+                        # label is used as-is.
+                        handedness=result.handedness[i][0].category_name,
+                        image_landmarks=np.array(
+                            [[p.x, p.y, p.z] for p in lms], dtype=np.float64
+                        ),
+                        world_landmarks=np.array(
+                            [[p.x, p.y, p.z] for p in world], dtype=np.float64
+                        ),
+                        image_size=(w, h),
+                    )
+                )
+            with self._lock:
+                self._latest = hands
+            if last_t is not None:
+                dt = now - last_t
+                if dt > 0:
+                    inst = 1.0 / dt
+                    ema = inst if ema == 0.0 else 0.9 * ema + 0.1 * inst
+                    self.fps = ema
+            last_t = now
+
+    def latest(self) -> list[HandFrame]:
+        with self._lock:
+            return list(self._latest)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._landmarker is not None:
+            self._landmarker.close()
+            self._landmarker = None
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+
+
+def save_session(path: str, frames: list[list[HandFrame]]) -> None:
+    n = len(frames)
+    t = np.zeros(n)
+    count = np.zeros(n, dtype=np.int64)
+    handed = np.full((n, 2), "", dtype="<U5")
+    image = np.zeros((n, 2, 21, 3))
+    world = np.zeros((n, 2, 21, 3))
+    size = (0, 0)
+    for i, hands in enumerate(frames):
+        hands = hands[:2]
+        count[i] = len(hands)
+        if hands:
+            t[i] = hands[0].timestamp
+            size = hands[0].image_size
+        for j, hf in enumerate(hands):
+            handed[i, j] = hf.handedness
+            image[i, j] = hf.image_landmarks
+            world[i, j] = hf.world_landmarks
+    # frames with no hands carry no timestamp of their own: interpolate
+    has = count > 0
+    if n and has.any() and not has.all():
+        idx = np.arange(n)
+        t = np.interp(idx, idx[has], t[has])
+    np.savez(
+        path,
+        t=t,
+        hand_count=count,
+        handedness=handed,
+        image=image,
+        world=world,
+        image_size=np.array(size, dtype=np.int64),
+    )
+
+
+def load_session(path: str) -> list[list[HandFrame]]:
+    with np.load(path, allow_pickle=False) as d:
+        t, count = d["t"], d["hand_count"]
+        handed, image, world = d["handedness"], d["image"], d["world"]
+        size = (int(d["image_size"][0]), int(d["image_size"][1]))
+    out: list[list[HandFrame]] = []
+    for i in range(len(t)):
+        out.append(
+            [
+                HandFrame(
+                    timestamp=float(t[i]),
+                    handedness=str(handed[i, j]),
+                    image_landmarks=image[i, j].copy(),
+                    world_landmarks=world[i, j].copy(),
+                    image_size=size,
+                )
+                for j in range(int(count[i]))
+            ]
+        )
+    return out
+
+
+class ReplaySource:
+    """Plays a recorded session in real time; same interface as HandTracker."""
+
+    def __init__(self, path: str, loop: bool = True) -> None:
+        self.path = path
+        self.loop = loop
+        self._frames = load_session(path)
+        with np.load(path, allow_pickle=False) as d:
+            self._t = np.asarray(d["t"], dtype=np.float64)
+        n = len(self._t)
+        span = float(self._t[-1] - self._t[0]) if n > 1 else 0.0
+        self.fps = (n - 1) / span if span > 0 else 30.0
+        self._lock = threading.Lock()
+        self._latest: list[HandFrame] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="ReplaySource", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        n = len(self._frames)
+        if n == 0:
+            return
+        while not self._stop.is_set():
+            t0 = time.monotonic()
+            base = self._t[0]
+            for i in range(n):
+                wait = (self._t[i] - base) - (time.monotonic() - t0)
+                if wait > 0 and self._stop.wait(wait):
+                    return
+                if self._stop.is_set():
+                    return
+                with self._lock:
+                    self._latest = self._frames[i]
+            if not self.loop:
+                return
+
+    def latest(self) -> list[HandFrame]:
+        with self._lock:
+            return list(self._latest)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
