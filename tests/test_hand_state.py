@@ -257,3 +257,54 @@ def test_held_over_drift_is_capped():
         late = b.update([])["Right"]
     moved = np.linalg.norm(late.palm_pos - first.palm_pos)
     assert moved <= np.linalg.norm(first.velocity) * HandStateBuilder.MAX_DRIFT + 1e-9
+
+
+# ---- depth clutch -------------------------------------------------------------
+def _clip(zs_true, curls, fake_fist_shift=0.0, dt=1 / 30):
+    """Frames of a still hand at x=0, y=0.25; when the hand is more than half
+    closed its apparent size is wrong by ``fake_fist_shift`` metres of depth
+    (the real-world fist artifact)."""
+    from tools.make_demo_replay import make_frame
+
+    out = []
+    for i, (z, c) in enumerate(zip(zs_true, curls)):
+        zf = z + (fake_fist_shift if c > 0.5 else 0.0)
+        out.append([make_frame(i * dt, "Right", (0.0, 0.25, zf), c)])
+    return out
+
+
+def _run(frames):
+    from handsandbox.app import DEFAULT_CALIBRATION
+
+    b = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION))  # mirror depth
+    return [b.update(f)["Right"] for f in frames]
+
+
+def test_clutch_hides_fist_depth_artifact():
+    n = 60
+    curls = [0.0] * 20 + list(np.linspace(0, 1, 6)) + [1.0] * (n - 26)
+    states = _run(_clip([0.0] * n, curls, fake_fist_shift=-0.08))
+    z = np.array([s.palm_pos[2] for s in states])
+    assert np.abs(z[19:] - z[19]).max() < 0.015  # was an 8 cm jump
+    assert any(s.depth_held for s in states[20:32])
+
+
+def test_real_depth_motion_with_still_fingers_is_not_held():
+    n = 45
+    zs = list(np.linspace(-0.2, 0.2, n))  # reach forward 40 cm in 1.5 s, hand open
+    states = _run(_clip(zs, [0.0] * n))
+    assert not any(s.depth_held for s in states)
+    assert states[-1].palm_pos[2] - states[0].palm_pos[2] > 0.3
+
+
+def test_clutch_offset_fades_back_to_the_measured_depth():
+    from handsandbox.config import CLUTCH_OFFSET_FADE
+
+    curls = [0.0] * 20 + list(np.linspace(0, 1, 6))
+    n_after = int(4 * CLUTCH_OFFSET_FADE * 30)
+    curls += [1.0] * n_after
+    n = len(curls)
+    states = _run(_clip([0.0] * n, curls, fake_fist_shift=-0.08))
+    z = states[-1].palm_pos[2]
+    measured = _run(_clip([-0.08] * 30, [1.0] * 30))[-1].palm_pos[2]
+    assert abs(z - measured) < 0.01  # after ~4 time constants the offset is gone

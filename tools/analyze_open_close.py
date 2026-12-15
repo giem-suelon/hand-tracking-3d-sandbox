@@ -79,9 +79,21 @@ def _unclamped_depth(size: float, cal: Calibration) -> float:
     return TABLE_Z[0] + t * (TABLE_Z[1] - TABLE_Z[0])
 
 
-def analyze(path: str, first_person: bool = True) -> dict:
+def fitted_calibration(frames) -> Calibration:
+    """near/far spanning this clip's hand sizes, so depth is never pinned."""
+    sizes = [palm_size(h) for hands in frames for h in hands]
+    lo, hi = np.percentile(sizes, [1, 99])
+    near = hi * 1.1
+    far = min(lo / 1.1, near / 1.35)
+    return Calibration(near, far)
+
+
+def analyze(path: str, first_person: bool = True, fit: bool = False) -> dict:
     frames = load_session(path)
-    cal = load_calibration(CALIBRATION_PATH) or Calibration(*DEFAULT_CALIBRATION)
+    if fit:
+        cal = fitted_calibration(frames)
+    else:
+        cal = load_calibration(CALIBRATION_PATH) or Calibration(*DEFAULT_CALIBRATION)
     # The hand being tested is the label whose finger bend varies most (the
     # other hand may be resting in view).
     bends: dict[str, list[float]] = {}
@@ -227,13 +239,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("path", nargs="?", help="session .npz (default: newest in recordings/)")
     ap.add_argument("--overview", action="store_true", help="analyse with overview (mirror) depth")
+    ap.add_argument("--fit-calibration", action="store_true",
+                    help="use a calibration fitted to this clip (depth never pinned), for comparisons")
     ap.add_argument("--from", dest="t0", type=float, default=None, help="only seconds >= this")
     ap.add_argument("--to", dest="t1", type=float, default=None, help="only seconds < this")
     args = ap.parse_args()
     path = args.path or newest_recording()
     if path is None:
         raise SystemExit("No recording found. Run:  python tools/record_session.py")
-    d = analyze(path, first_person=not args.overview)
+    d = analyze(path, first_person=not args.overview, fit=args.fit_calibration)
     if args.t0 is not None or args.t1 is not None:
         m = (d["t"] >= (args.t0 or 0.0)) & (d["t"] < (args.t1 if args.t1 is not None else np.inf))
         for k, v in list(d.items()):

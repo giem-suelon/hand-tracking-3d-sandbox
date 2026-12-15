@@ -35,7 +35,12 @@ RIGID_PALM = (0, 5, 9, 13, 17)
 # pinky knuckle). Scales knuckle width to "palm length" pixels, the unit
 # calibrations use.
 KNUCKLE_TO_PALM = 1.12
-MAX_FORESHORTENING = 2.0  # knuckle bar turned > 60 deg from the screen: use the span
+# The knuckle bar's 3D angle is trusted fully up to BLEND_START (~40 deg
+# turned from the screen) and not at all from MAX_FORESHORTENING (60 deg);
+# in between the knuckle measure blends linearly into the on-screen span, so
+# turning the hand never makes the size (and depth) jump.
+BLEND_START = 1.3
+MAX_FORESHORTENING = 2.0
 
 
 def _span_size(frame: HandFrame) -> float:
@@ -57,8 +62,9 @@ def palm_size(frame: HandFrame) -> float:
     ~13% (knuckles fold toward the camera) and MediaPipe's 3D palm size ~8%.
     When the bar turns away from the screen it looks shorter, so it is
     lengthened by MediaPipe's 3D direction of the bar (its angle only, not its
-    size, which a fist distorts). Past MAX_FORESHORTENING, or without usable
-    3D points, falls back to the on-screen span. Scaled by KNUCKLE_TO_PALM so
+    size, which a fist distorts). Between BLEND_START and MAX_FORESHORTENING
+    it blends smoothly into the on-screen span; past that, or without usable
+    3D points, it is the span. Scaled by KNUCKLE_TO_PALM so
     the units match the palm-length pixels calibrations use.
     """
     w, h = frame.image_size
@@ -70,8 +76,10 @@ def palm_size(frame: HandFrame) -> float:
         bar_3d_xy = float(np.linalg.norm(wld[1, :2] - wld[0, :2]))
         if bar_img > 0 and bar_3d > 1e-4 and bar_3d_xy > 1e-6:
             fore = bar_3d / bar_3d_xy
-            if fore <= MAX_FORESHORTENING:
-                return bar_img * fore * KNUCKLE_TO_PALM
+            if fore < MAX_FORESHORTENING:
+                knuckle = bar_img * fore * KNUCKLE_TO_PALM
+                w = min(1.0, (MAX_FORESHORTENING - fore) / (MAX_FORESHORTENING - BLEND_START))
+                return knuckle if w >= 1.0 else w * knuckle + (1.0 - w) * _span_size(frame)
     return _span_size(frame)
 
 

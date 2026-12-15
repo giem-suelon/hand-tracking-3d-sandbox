@@ -37,7 +37,11 @@ app estimates distance from how big your hand looks:
    toward the camera) — cutting the fake depth jump on grabbing from ~10 cm to
    ~1.7 cm. When the hand turns edge-on, the width is corrected by the angle of
    the knuckle bar in MediaPipe's 3D hand.
-3. **Smoothing** is stronger on depth, the noisiest axis.
+3. **Smoothing** is stronger on depth, the noisiest axis, and a **depth clutch**
+   holds depth while the fingers close/open or the palm turns fast (when apparent
+   size is least trustworthy), then re-anchors it so it continues without a jump
+   (the correction fades over ~3 s). Replaying recorded clips, it cut the depth
+   jump on grabbing to ~0 cm and the depth wobble while rotating from 3.8 to 0.7 cm.
 4. **The design hides the remaining error:**
    - a shallow tabletop;
    - shadows under hands and objects;

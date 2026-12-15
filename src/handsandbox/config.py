@@ -20,6 +20,20 @@ TRACK_CONFIDENCE = 0.3
 # A hand that tracking loses stays on screen this long (drifting the way it
 # moved, fading), so short dropouts are invisible and do not drop objects.
 LOST_HOLD_SECONDS = 0.4
+# Depth clutch: while the fingers close/open or the palm rotates fast, the
+# apparent hand size (and so depth) is unreliable, so depth is held at its
+# value from just before the change, for CLUTCH_SECONDS after it settles.
+# Rates were set from recorded open/close clips: at rest ~20 deg/s finger
+# bend and ~70 deg/s palm turn (noise); opening/closing > 150 deg/s.
+CLUTCH_SECONDS = 0.2
+CLUTCH_BEND_RATE = 120.0  # deg/s, mean finger joint bend
+CLUTCH_TURN_RATE = 300.0  # deg/s, palm facing direction
+# When the clutch lets go, depth stays continuous: the gap between the held
+# depth and the new reading is kept as an offset (the fist error persists
+# while the fist is held), fading with this time constant so a real move
+# made during the change is not lost for good.
+CLUTCH_OFFSET_FADE = 3.0  # s
+CLUTCH_MAX_OFFSET = 0.15  # m
 VELOCITY_WINDOW = 0.1
 PHYSICS_DT = 1 / 120
 

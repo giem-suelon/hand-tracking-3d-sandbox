@@ -7,6 +7,11 @@ from collections import deque
 import numpy as np
 
 from handsandbox.config import (
+    CLUTCH_BEND_RATE,
+    CLUTCH_MAX_OFFSET,
+    CLUTCH_OFFSET_FADE,
+    CLUTCH_SECONDS,
+    CLUTCH_TURN_RATE,
     HAND_SCALE,
     HAND_Y,
     JUMP_RESET,
@@ -22,6 +27,25 @@ from handsandbox.types import HandFrame, HandState
 __all__ = ["HandFrame", "HandState", "VelocityEstimator", "HandStateBuilder"]
 
 PALM_INDICES = (0, 5, 9, 13, 17)
+_FINGER_CHAINS = ((0, 5, 6, 7, 8), (0, 9, 10, 11, 12), (0, 13, 14, 15, 16), (0, 17, 18, 19, 20))
+
+
+def finger_bend(world: np.ndarray) -> float:
+    """Mean bend of the four fingers' three joints, in degrees (0 = straight)."""
+    total = 0.0
+    for chain in _FINGER_CHAINS:
+        pts = world[list(chain)]
+        segs = np.diff(pts, axis=0)
+        segs = segs / (np.linalg.norm(segs, axis=1, keepdims=True) + 1e-12)
+        cos = np.clip(np.sum(segs[1:] * segs[:-1], axis=1), -1.0, 1.0)
+        total += float(np.degrees(np.arccos(cos)).sum())
+    return total / 12.0
+
+
+def palm_normal(world: np.ndarray) -> np.ndarray:
+    """Unit vector the palm faces (from the wrist and index/pinky knuckles)."""
+    n = np.cross(world[5] - world[0], world[17] - world[0])
+    return n / (np.linalg.norm(n) + 1e-12)
 
 
 class VelocityEstimator:
@@ -67,6 +91,49 @@ class _HandTrack:
         # over a short tracking dropout.
         self.last_state: HandState | None = None
         self.seen_t: float | None = None
+        # Depth clutch state.
+        self.prev_pose: tuple[float, float, np.ndarray] | None = None  # (t, bend, normal)
+        self.bend_rate = 0.0
+        self.turn_rate = 0.0
+        self.hold_until = -np.inf
+        self.held_z: np.ndarray | None = None
+        self.z_offset = np.zeros(1)
+        self.offset_t: float | None = None
+        self.z_hist: deque[tuple[float, np.ndarray]] = deque()  # recent filtered z
+
+    def clutch(self, t: float, world: np.ndarray, z_raw: np.ndarray) -> tuple[np.ndarray, bool]:
+        """Depth input for this frame: held during a fist/turn change, then
+        the raw depth plus a slowly fading offset that keeps it continuous."""
+        bend, normal = finger_bend(world), palm_normal(world)
+        if self.prev_pose is not None:
+            pt, pb, pn = self.prev_pose
+            dt = t - pt
+            if 0.0 < dt < 0.2:
+                turn = float(np.degrees(np.arccos(np.clip(np.dot(normal, pn), -1.0, 1.0))))
+                self.bend_rate = 0.5 * self.bend_rate + 0.5 * abs(bend - pb) / dt
+                self.turn_rate = 0.5 * self.turn_rate + 0.5 * turn / dt
+        self.prev_pose = (t, bend, normal)
+        if self.bend_rate > CLUTCH_BEND_RATE or self.turn_rate > CLUTCH_TURN_RATE:
+            if t >= self.hold_until or self.held_z is None:
+                # The rate shows a change only a frame or two late, so hold the
+                # depth from ~0.1 s ago, before the change began.
+                self.held_z = self.z_hist[0][1].copy() if self.z_hist else z_raw.copy()
+            self.hold_until = t + CLUTCH_SECONDS
+        if t < self.hold_until and self.held_z is not None:
+            return self.held_z, True
+        if self.held_z is not None:  # clutch just let go: re-anchor, no jump
+            self.z_offset = np.clip(self.held_z - z_raw, -CLUTCH_MAX_OFFSET, CLUTCH_MAX_OFFSET)
+            self.offset_t = t
+            self.held_z = None
+        elif self.offset_t is not None:
+            self.z_offset = self.z_offset * float(np.exp(-max(t - self.offset_t, 0.0) / CLUTCH_OFFSET_FADE))
+            self.offset_t = t
+        return z_raw + self.z_offset, False
+
+    def remember_z(self, t: float, z: np.ndarray) -> None:
+        self.z_hist.append((t, z.copy()))
+        while len(self.z_hist) > 1 and t - self.z_hist[0][0] > 0.1:
+            self.z_hist.popleft()
 
 
 _OTHER = {"Left": "Right", "Right": "Left"}
@@ -185,7 +252,9 @@ class HandStateBuilder:
             t = frame.timestamp
             tr.last_raw_xy = raw[:2].copy()
             xy = tr.xy(t, raw[:2])
-            z = tr.z(t, raw[2:])
+            z_in, held = tr.clutch(t, np.asarray(frame.world_landmarks, dtype=float), raw[2:])
+            z = tr.z(t, z_in)
+            tr.remember_z(t, z)
             pos = np.concatenate([xy, z])
             tr.vel.add(t, pos)
 
@@ -202,6 +271,7 @@ class HandStateBuilder:
                 velocity=tr.vel.velocity(),
                 world_landmarks=world,
                 timestamp=t,
+                depth_held=held,
             )
             tr.last_state, tr.seen_t = out[label], t
         for label, tr in self._tracks.items():

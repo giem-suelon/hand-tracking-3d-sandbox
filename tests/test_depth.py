@@ -193,7 +193,7 @@ def test_palm_size_corrects_turning_edge_on():
 
     k = 2000.0
     flat = _seen(hand_pose(0.0, "Right"), k)
-    turned = _seen(_turn(hand_pose(0.0, "Right"), 50), k)
+    turned = _seen(_turn(hand_pose(0.0, "Right"), 35), k)  # inside the fully trusted range
     assert palm_size(turned) == pytest.approx(palm_size(flat), rel=1e-6)
 
 
@@ -214,3 +214,12 @@ def test_palm_size_ignores_mediapipe_shrinking_a_fist():
     seen = _seen(world, k)
     shrunk = dataclasses.replace(seen, world_landmarks=world * 0.9)
     assert palm_size(shrunk) == pytest.approx(palm_size(seen), rel=1e-9)
+
+
+def test_palm_size_blends_smoothly_while_turning():
+    """No step anywhere between facing the camera and edge-on."""
+    from tools.make_demo_replay import hand_pose
+
+    sizes = [palm_size(_seen(_turn(hand_pose(1.0, "Right"), a), 2000.0)) for a in np.arange(0, 80.5, 0.5)]
+    steps = np.abs(np.diff(sizes)) / np.median(sizes)
+    assert steps.max() < 0.01  # < 1% per half degree
