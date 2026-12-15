@@ -40,3 +40,9 @@ recordings/
 *.egg-info/
 build/
 dist/
+
+# Screen recordings (raw, may show the desktop / face)
+*.mp4
+*.mov
+*.mkv
+!docs/media/*.mp4

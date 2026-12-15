@@ -1,150 +1,185 @@
 # Hand-Tracking 3D Sandbox
 
-Use your hands, with nothing but a regular laptop webcam, to pick up,
-stack and throw objects in a 3D physics sandbox.
+[![tests](https://github.com/giem-suelon/hand-tracking-3d-sandbox/actions/workflows/tests.yml/badge.svg)](https://github.com/giem-suelon/hand-tracking-3d-sandbox/actions/workflows/tests.yml)
+![Python 3.11](https://img.shields.io/badge/python-3.11-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-<!-- Record a 10–20 s clip of the app window and save it as docs/demo.gif -->
-![demo](docs/demo.gif)
+**Pick up, stack and throw 3D blocks with your bare hands, using nothing but a laptop webcam.**
 
-**Stack:** Python 3.11 · MediaPipe Hand Landmarker · OpenCV · Ursina (Panda3D) ·
-Bullet physics · scikit-learn gesture classifier trained on my own recordings.
+No VR headset, no depth camera, no game engine: Python, MediaPipe, Panda3D and
+Bullet physics. A single ordinary webcam is turned into two tracked 3D hands that
+grab, rotate, place and throw objects in real time.
+
+![Building a four-block tower with both hands](docs/media/demo.gif)
+
+<sub>Real session, 2× speed. Bottom right: the live camera view with the detected
+hand skeletons and gestures (face pixelated). [Full 49-second video](docs/media/demo.mp4).</sub>
+
+---
+
+## Highlights
+
+- **3D from a 2D webcam.** Depth is estimated from how big your hand looks, with a
+  per-session calibration and a "depth clutch" that stops the hand lurching
+  forward when you make a fist. Every fix was measured on recorded sessions (numbers below).
+- **Physics that follows your hand.** Held objects move *and rotate* with your
+  palm; a swing throws, a flick of the wrist adds spin; opening your hand slowly
+  sets a block down gently and squares it onto the one below.
+- **Stacking game.** Seven blocks, two planks, a live stack-height counter and
+  your best tower of the session.
+- **Built to keep working.** 196 automated tests, a replay smoke test of the real
+  app, an architecture test that keeps the core engine-free, and git hooks that
+  block secrets from ever being committed.
+
+| Calibration (every launch) | Settings (Esc) |
+|---|---|
+| ![Calibration card](docs/media/calibration.png) | ![Settings menu](docs/media/settings.png) |
 
 ## How it works
 
+```mermaid
+flowchart LR
+    A[Webcam<br/>OpenCV, own thread] --> B[MediaPipe<br/>Hand Landmarker<br/>21 joints per hand]
+    B --> C[Depth from<br/>hand size<br/>+ calibration]
+    C --> D[Smoothing<br/>One Euro filter<br/>+ depth clutch]
+    D --> E[Hand state<br/>position, rotation,<br/>velocity]
+    E --> F[Gesture<br/>classifier]
+    F --> G[Grab / place /<br/>throw logic]
+    G --> H[Bullet physics]
+    H --> I[Panda3D / Ursina<br/>render + HUD]
 ```
-Webcam (OpenCV, own thread, mirrored)
-  → MediaPipe Hand Landmarker      21 joints per hand, image + 3D "world" coords
-  → Depth from hand size           apparent palm size → distance (calibrated)
-  → One Euro smoothing             removes jitter with little added lag
-  → Hand state                     scene position, 3D finger pose, velocity
-  → Gesture classifier             open / grab / pinch / point (my trained MLP)
-  → Interaction                    reach highlight, grab with hysteresis, throw
-  → Bullet physics → Ursina render hands, objects, shadows, HUD
-```
 
-### The hard part: depth from one webcam
+### The hard part: depth from one camera
 
-A single camera measures left/right and up/down well, but not distance. The
-app estimates distance from how big your hand looks:
+A webcam measures left/right and up/down well, but not distance. The app
+estimates distance from the apparent size of your hand (bigger = closer), which
+raises three problems, each solved and then measured on recorded sessions:
 
-1. **Finger pose** comes from MediaPipe's 3D world landmarks, which are reliable.
-2. **Hand distance** comes from apparent palm size, which is roughly
-   proportional to 1/distance. A quick, about 7-second calibration (hand near, then far)
-   maps that size onto the table's depth. The size is the **knuckle width** (index
-   knuckle to pinky knuckle), the one part of the hand a fist does not move.
-   Measured on a recorded open/close test (`tools/analyze_open_close.py`), a fist
-   changed it ~2.4%, against ~13% for wrist-to-knuckle lengths (the knuckles fold
-   toward the camera) — cutting the fake depth jump on grabbing from ~10 cm to
-   ~1.7 cm. When the hand turns edge-on, the width is corrected by the angle of
-   the knuckle bar in MediaPipe's 3D hand.
-3. **Smoothing** is stronger on depth, the noisiest axis, and a **depth clutch**
-   holds depth while the fingers close/open or the palm turns fast (when apparent
-   size is least trustworthy), then re-anchors it so it continues without a jump
-   (the correction fades over ~3 s). Replaying recorded clips, it cut the depth
-   jump on grabbing to ~0 cm and the depth wobble while rotating from 3.8 to 0.7 cm.
-4. **The design hides the remaining error:**
-   - a shallow tabletop;
-   - shadows under hands and objects;
-   - the object in reach lights up;
-   - grabbing is more forgiving in depth than sideways.
+| Problem | Fix | Measured effect |
+|---|---|---|
+| Making a fist changes how big the hand looks, so the hand "jumps" toward or away from you on every grab | Measure the **knuckle width** (index to pinky knuckle), the part of the hand a fist doesn't move, corrected for tilt using MediaPipe's 3D hand | fist changes the size signal by **2.4%** instead of 13% |
+| Closing or opening the fingers, and turning the palm fast, still disturb the estimate | **Depth clutch**: while fingers bend fast (>120°/s) or the palm turns fast (>300°/s), depth is held, then re-anchored with a correction that fades over 3 s | depth jump when grabbing **3.6 → 0.1 cm**; wobble while rotating **3.8 → 0.7 cm** |
+| Hands vanish for a few frames when seen edge-on | Keep a lost hand for 0.4 s, coasting on its last velocity, drawn faded | no more dropped blocks from brief tracking loss |
 
-### The ML part: a gesture classifier trained on my own data
+Distance still varies with lighting, seating and camera angle, so a short
+near/far **calibration runs every time the app opens**.
+
+The rest of the error is hidden by design:
+- the tabletop is shallow;
+- hands and objects cast shadows, so you can judge height;
+- the object in reach lights up;
+- grabbing is more forgiving in depth than sideways.
+
+### Rotation that follows the hand
+
+The palm's orientation comes from rigid palm points only (wrist and knuckles), so
+curling the fingers doesn't turn a held block. Closing a fist still tilts the
+tracked palm by about 10–12° (measured), so the first 0.15 s of a grab is ignored
+before the object starts turning with the hand. On a steady hand the tracked
+angle moves less than 1° per frame.
+
+### The ML part: a gesture classifier
+
+The app recognises open / grab / pinch / point for each hand.
 
 | Step | What happens |
 |---|---|
-| Record | `tools/record_gestures.py`: labelled landmark samples (numbers only, no images), one file per session |
-| Features | Landmarks normalised for position, rotation, size and left/right; plus 15 finger flexion angles and the pinch distance (79 features) |
-| Train | `tools/train_gestures.py`: StandardScaler + MLP, test split **by session** so the score isn't inflated by near-duplicate frames |
-| Compare | `tools/evaluate_gestures.py`: MLP vs a 200-tree random forest vs a hand-written rule baseline, on the same held-out session, plus leave-one-session-out accuracy and per-prediction latency |
-| Use | The app loads the model; if it is missing or incompatible it falls back to the rules automatically |
+| Record | `tools/record_gestures.py` saves labelled landmark samples (numbers only, never images), one file per session |
+| Features | 79 features: landmarks normalised for position, rotation, size and handedness, plus 15 finger flexion angles and the pinch distance |
+| Train | `tools/train_gestures.py`: StandardScaler + MLP, with the test split **by session**, so near-duplicate frames can't inflate the score |
+| Compare | `tools/evaluate_gestures.py`: MLP vs 200-tree random forest vs a hand-written rule baseline, plus leave-one-session-out accuracy and latency per prediction |
+| Fallback | If no trained model is present, the app uses the rule-based classifier automatically |
 
-**Why an MLP, not a random forest:** on this laptop a 200-tree forest took
-about 15–30 ms per prediction, which by itself blows a 30 FPS frame budget
-(33 ms). The MLP takes about 1 ms.
+**Why an MLP:** a 200-tree random forest took 15–30 ms per prediction on this
+laptop, which by itself breaks a 30 FPS frame budget (33 ms). The MLP takes about 1 ms.
 
-**Results:** _run the evaluation (below) and paste `reports/gestures.md`
-here, with `reports/confusion.png`._
+> Status: the training and evaluation pipeline is built and tested. The demo
+> above runs on the rule-based classifier; a trained model needs a few recorded
+> sessions first (see [Train your own gestures](#train-your-own-gestures)).
 
-## Install (Windows, Python 3.11)
+## Performance
+
+Measured on a Windows laptop with its built-in webcam:
+
+| Measure | Result |
+|---|---|
+| Camera + hand detection | **30 FPS** (Media Foundation backend; DirectShow gave 14–20) |
+| Hand detector | 13–17 ms per frame |
+| Rendering | ~60 FPS |
+| Camera-to-screen latency | ~25 ms (replay) |
+| Gesture prediction | ~1 ms |
+
+## Controls
+
+| Gesture / key | Action |
+|---|---|
+| Close your hand (or pinch) near a lit-up object | grab |
+| Move and turn your hand | the object follows, rotation included |
+| Open your hand while swinging | throw (a wrist flick adds spin) |
+| Open your hand slowly over a block | place it, squared onto the block below |
+| **Esc** | settings menu (pauses): throw strength, gentle-place speed, stack assist, grab reach, hold blocks level, camera preview, view, stats, recalibrate, reset, quit |
+| R / C / V / F | reset / recalibrate / camera preview / first-person ↔ overview |
+| Tab / H | performance stats / show key hints again |
+
+## Install and run (Windows, Python 3.11)
 
 ```powershell
 py -3.11 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements-lock.txt
 .venv\Scripts\python -m pip install -e .
 .venv\Scripts\python tools\download_model.py
-.venv\Scripts\python tools\install_hooks.py
-```
-
-The last line installs the git hooks that scan for secrets before every commit
-(the staged content) and every push (the lines the pushed commits add). The
-protection only works after you run it.
-
-## Run
-
-```powershell
 .venv\Scripts\python -m handsandbox
 ```
 
-The first run shows the depth calibration. Hold your open hand close to the
-camera, then as far back as is comfortable.
-
-| Key / gesture | Action |
-|---|---|
-| Close hand or pinch near a lit-up object | grab |
-| Turn your wrist while holding | the object turns with your hand; a wrist flick spins a throw (Settings → Hold blocks level keeps blocks flat instead) |
-| Open hand | release; swing first to throw |
-| Open slowly over a block | place it: it is set down gently and squared onto the block under it |
-| R | reset the scene |
-| C | recalibrate depth |
-| V | show or hide the camera preview (your image with the detected hand skeleton, bottom-right) |
-| F | switch between first-person view (default: reaching toward the screen reaches into the scene) and the overview from across the table (mirror-like depth) |
-| Tab | show or hide performance stats (FPS, detection rate, latency) |
-| H | show the key hints again (they fade after a few seconds) |
-| Esc | settings menu (pauses the game): throw strength, gentle-place speed, stack assist, grab reach, hold blocks level, camera preview, view, stats, recalibrate, reset, quit. Arrow keys or WASD + Enter, or click. Values are saved to `settings.json`. |
+Hold your open hand close to the camera, then far back, to calibrate, and play.
 
 Options:
-- `--camera N` picks another webcam.
-- Calibration runs every time the app opens with the webcam and cannot be skipped (lighting and seating change between sessions); the game starts once it is done.
-- `--replay FILE.npz` plays a recorded session instead of the camera.
-- `--rules` uses the rule-based gesture classifier instead of a trained model.
-- `--default-calibration` ignores `calibration.json` and uses a default calibration.
+- `--camera N`: use another webcam.
+- `--replay FILE.npz`: play a recorded session instead of the camera.
+- `--rules`: use the rule-based gesture classifier.
 
-## Train your own gestures
+### Train your own gestures
 
 ```powershell
-.venv\Scripts\python tools\record_gestures.py    # [--camera N]; 1-4 pick label, Space start/stop, Q quit
+.venv\Scripts\python tools\record_gestures.py    # 1-4 pick a gesture, Space start/stop, Q quit
 .venv\Scripts\python tools\train_gestures.py
 .venv\Scripts\python tools\evaluate_gestures.py  # writes reports\gestures.md + confusion.png
 ```
 
-Record at least 3 sessions (different lighting or positions), each with about
+Record at least 3 sessions, in different lighting or positions, each with about
 200 samples per gesture.
 
-## Check that everything works
+## Development
 
 ```powershell
-.venv\Scripts\python tools\check_all.py
+.venv\Scripts\python tools\install_hooks.py   # secret-scanning git hooks
+.venv\Scripts\python tools\check_all.py       # tests + secret scan + scripted demo + replay smoke test
 ```
 
-This runs the full test suite, a scan for accidentally committed secrets, and
-a replay smoke test of the real app. Run `tools\make_demo_replay.py` once to
-create a synthetic recording for the smoke test.
+The diagnostic tools used for the measurements above:
 
-## Performance
-
-| Measure | Result |
+| Tool | What it does |
 |---|---|
-| Synthetic replay | about 57 FPS render, 1 ms per gesture prediction |
-| Latency (replay) | about 25 ms from a frame being published to it being on screen (HUD and `--smoke` show `latency_ms`) |
-| Latency (live webcam) | _shown live in the HUD: capture timestamp to screen; fill in_ |
-| Live webcam on my laptop | _run `tools\spike_fps.py` and fill in_ |
+| `tools/diagnose_fps.py` | camera vs detector speed per backend |
+| `tools/record_session.py` | record a landmark-only session for replay |
+| `tools/analyze_open_close.py` | how much the hand drifts on open/close, and why (chart) |
+| `tools/make_demo_replay.py` | scripted synthetic session for smoke tests |
+| `tools/make_gif.py` | turn a screen recording into a README GIF |
+
+Project layout:
+- **`src/handsandbox/`:** tracking, depth, filters, hand state, gestures and
+  interaction are pure Python and NumPy, with no engine imports (enforced by a
+  test). `physics.py`, `scene.py`, `ui.py` and `app.py` hold the engine code.
+- **`docs/superpowers/`:** the design spec and build plan the project was built from.
 
 ## Privacy
 
-No webcam images or video are ever saved; recordings are landmark numbers only.
-No API keys are needed. Git hooks (installed by `tools\install_hooks.py`) block any
-commit or push that looks like it contains a secret.
+- **No images saved:** no webcam images or video are ever stored; recordings
+  are landmark numbers only.
+- **No secrets:** no API keys are needed, and git hooks block commits that look
+  like they contain one.
+- **Demo video:** the face in it is pixelated.
 
 ## License
 
-MIT
+[MIT](LICENSE)
