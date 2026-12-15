@@ -176,3 +176,9 @@ def test_pre_push_scans_non_ascii_paths(repo):
     head = _git(repo, "rev-parse", "HEAD")
     r = _scan(repo, "--pre-push", stdin=f"refs/heads/main {head} refs/heads/main {base}\n")
     assert r.returncode == 1 and "café.txt" in r.stdout
+
+
+def test_calls_with_spaced_arguments_are_not_flagged():
+    assert scan_text("key = tuple((f.timestamp, f.handedness) for f in frames)") == []
+    assert scan_text("cache_key = make_key(a, b)") == []
+    assert scan_text("API_KEY=" + "abc123def456ghi789")  # still caught

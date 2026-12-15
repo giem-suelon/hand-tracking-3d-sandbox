@@ -61,6 +61,10 @@ def _unquoted_secret(text: str) -> bool:
         v = m.group("v")
         if v.startswith(_CODE_START) or v.rstrip(",;").endswith(")"):
             continue
+        # A call/expression such as tuple((f.timestamp, ...)): the value regex
+        # stops at the first space, so the closing ")" may not be captured.
+        if "(" in v:
+            continue
         if _IDENTIFIER_LIKE.match(v):
             continue
         return True
