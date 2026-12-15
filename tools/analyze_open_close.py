@@ -66,7 +66,7 @@ def effect(signal: np.ndarray, curl01: np.ndarray, t: np.ndarray) -> tuple[float
     X = np.column_stack([np.ones_like(c), c, tt - tt.mean()])
     coef, *_ = np.linalg.lstsq(X, s, rcond=None)
     resid_t = s - coef[2] * (tt - tt.mean())
-    r = float(np.corrcoef(resid_t, c)[0, 1])
+    r = float(np.corrcoef(resid_t, c)[0, 1]) if np.std(resid_t) > 1e-12 else 0.0
     return float(coef[1]), r
 
 
