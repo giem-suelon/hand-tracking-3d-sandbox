@@ -135,9 +135,9 @@ def test_palm_pushes_object():
 def test_default_scene_and_objects():
     w = PhysicsWorld()
     ids = default_scene(w)
-    assert len(ids) == 10
+    assert len(ids) == 11
     infos = w.objects()
-    assert len(infos) == 10
+    assert len(infos) == 11
     assert all(i.radius > 0 for i in infos)
     w.remove_palm("Left")  # no-op when absent
 
@@ -191,7 +191,7 @@ def test_shape_info_reports_kind_and_size():
 def test_shape_info_covers_default_scene():
     w = PhysicsWorld()
     kinds = [w.shape_info(i)[0] for i in default_scene(w)]
-    assert kinds == ["box"] * 4 + ["sphere"] * 4 + ["cylinder"] * 2
+    assert kinds == ["box"] * 9 + ["sphere"] * 2
 
 
 def test_releasing_palm_collides_again_once_separated():
@@ -205,3 +205,105 @@ def test_releasing_palm_collides_again_once_separated():
     run(w, 0.3)
     assert w._ghost == {}
     w.remove_palm("Right")  # must not fail on a palm that is back in the world
+
+
+# ---- stacking ---------------------------------------------------------------
+def _carry(w, oid, path, hand="Right", dt=1 / 60):
+    for p in path:
+        w.set_palm(hand, np.asarray(p, dtype=float))
+        w.step(dt)
+
+
+def _upright(q, tol=0.02):
+    from handsandbox.physics import _qmat
+
+    return abs(_qmat(q)[1, 1]) > 1 - tol  # local y still points up
+
+
+def _stack_three():
+    w = PhysicsWorld()
+    a = w.add_box((0.04, 0.04, 0.04), (0.0, 0.04, 0.0))
+    b = w.add_box((0.04, 0.04, 0.04), (0.2, 0.04, 0.0))
+    c = w.add_box((0.04, 0.04, 0.04), (-0.2, 0.04, 0.0))
+    run(w, 0.5)
+    for oid, x in ((b, 0.2), (c, -0.2)):
+        w.set_palm("Right", np.array([x, 0.1, 0.0]))
+        w.step(1 / 60)
+        assert w.hold("Right", oid)
+        # lift, carry over the stack (slightly off-centre), lower onto it
+        path = [np.array([x, 0.1 + 0.01 * i, 0.0]) for i in range(20)]
+        path += [np.array([x + (0.012 - x) * k, 0.3, 0.01]) for k in np.linspace(0, 1, 30)]
+        path += [np.array([0.012, 0.3 - 0.01 * i, 0.01]) for i in range(30)]  # pushes down into the stack
+        _carry(w, oid, path)
+        w.release(oid, np.array([0.1, 0.0, 0.0]))  # slow: a placement
+        w.remove_palm("Right")
+        run(w, 1.0)
+    return w, (a, b, c)
+
+
+def test_three_blocks_stack_and_stay():
+    w, (a, b, c) = _stack_three()
+    run(w, 3.0)
+    ys = sorted(w.pose(o)[0][1] for o in (a, b, c))
+    assert np.allclose(ys, [0.04, 0.12, 0.20], atol=0.006)
+    xs = [w.pose(o)[0][0] for o in (a, b, c)]
+    assert max(xs) - min(xs) < 0.002  # stack assist centred them
+    assert all(_upright(w.pose(o)[1]) for o in (a, b, c))
+    assert w.stack_height() == 3
+
+
+def test_held_block_hovers_instead_of_pushing_the_stack_down():
+    w = PhysicsWorld()
+    base = w.add_box((0.04, 0.04, 0.04), (0.0, 0.04, 0.0))
+    held = w.add_box((0.04, 0.04, 0.04), (0.0, 0.3, 0.0))
+    run(w, 0.5)
+    w.set_palm("Right", np.array([0.0, 0.33, 0.0]))
+    w.hold("Right", held)
+    _carry(w, held, [np.array([0.0, 0.33 - 0.01 * i, 0.0]) for i in range(40)])
+    assert w.pose(held)[0][1] >= 0.12 + 0.002  # resting height on the base, not inside it
+    assert abs(w.pose(base)[0][1] - 0.04) < 0.003  # base not shoved
+
+
+def test_held_block_squares_up_level():
+    w = PhysicsWorld()
+    oid = w.add_box((0.04, 0.04, 0.04), (0.0, 0.2, 0.0))
+    from panda3d.core import Quat
+
+    w._bodies[oid].np.setQuat(Quat(0.92, 0.3, 0.2, 0.1))  # knocked over and tilted
+    w.set_palm("Right", np.array([0.0, 0.24, 0.0]))
+    w.hold("Right", oid)
+    _carry(w, oid, [np.array([0.0, 0.24, 0.0])] * 12)  # 0.2 s
+    assert _upright(w.pose(oid)[1], tol=1e-6)
+
+
+def test_fast_release_still_throws_a_block():
+    w = PhysicsWorld()
+    oid = w.add_box((0.04, 0.04, 0.04), (0.0, 0.2, 0.0))
+    w.set_palm("Right", np.array([0.0, 0.24, 0.0]))
+    w.hold("Right", oid)
+    w.step(1 / 60)
+    w.release(oid, np.array([2.0, 0.0, 0.0]))
+    w.step(1 / 60)
+    assert w._bodies[oid].node.getLinearVelocity()[0] > 1.5
+
+
+def test_slow_release_far_from_centre_is_not_snapped():
+    w = PhysicsWorld()
+    base = w.add_box((0.04, 0.04, 0.04), (0.0, 0.04, 0.0))
+    oid = w.add_box((0.04, 0.04, 0.04), (0.06, 0.3, 0.0))
+    run(w, 0.3)
+    w.set_palm("Right", np.array([0.06, 0.33, 0.0]))
+    w.hold("Right", oid)
+    _carry(w, oid, [np.array([0.06, 0.33 - 0.01 * i, 0.0]) for i in range(30)])
+    w.release(oid, np.zeros(3))
+    assert abs(w.pose(oid)[0][0] - 0.06) < 0.005  # left where it was put (half on, half off)
+
+
+def test_palm_collider_is_back_after_reset_while_holding():
+    w = PhysicsWorld()
+    oid = w.add_box((0.04, 0.04, 0.04), (0.0, 0.2, 0.0))
+    w.set_palm("Right", np.array([0.0, 0.24, 0.0]))
+    w.hold("Right", oid)
+    assert "Right" in w._palm_out
+    w.reset()
+    assert "Right" not in w._palm_out

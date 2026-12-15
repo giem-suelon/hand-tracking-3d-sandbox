@@ -15,7 +15,7 @@ from panda3d.bullet import (
 )
 from panda3d.core import NodePath, Quat, Vec3
 
-from handsandbox.config import PHYSICS_DT, TABLE_X, TABLE_Z
+from handsandbox.config import PHYSICS_DT, PLACE_SPEED, STACK_SNAP, TABLE_X, TABLE_Z
 from handsandbox.types import ObjectInfo
 
 PALM_RADIUS = 0.04
@@ -23,14 +23,55 @@ RESPAWN_Y = -1.0
 GRIP_EASE_SECONDS = 0.1  # a grabbed object eases from its grab offset to the grip over this time
 GRIP_OFFSET_FRACTION = 0.5  # grip offset = (0, -radius * this, 0): held just under the palm
 GHOST_MAX_SECONDS = 1.0  # longest a releasing palm stays non-colliding
+HOVER_GAP = 0.003  # a held block hovers this far above what is under it
+
+
+# ---- quaternion helpers, (w, x, y, z) ------------------------------------
+def _qmat(q: np.ndarray) -> np.ndarray:
+    w, x, y, z = q
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def _yaw_quat(yaw: float) -> np.ndarray:
+    """Rotation by yaw about the vertical (y) axis."""
+    return np.array([math.cos(yaw / 2), 0.0, math.sin(yaw / 2), 0.0])
+
+
+def _level(q: np.ndarray) -> np.ndarray:
+    """The upright orientation keeping q's turn about the vertical."""
+    m = _qmat(q)
+    ax = m[:, 0] if abs(m[1, 0]) < 0.9 else m[:, 2]  # local x, or z if x points up
+    return _yaw_quat(math.atan2(-ax[2], ax[0]))
+
+
+def _slerp(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
+    d = float(np.dot(a, b))
+    if d < 0:
+        b, d = -b, -d
+    if d > 0.9995:
+        q = a + k * (b - a)
+    else:
+        th = math.acos(d)
+        q = (math.sin((1 - k) * th) * a + math.sin(k * th) * b) / math.sin(th)
+    return q / np.linalg.norm(q)
 
 
 class _Hold:
-    def __init__(self, hand: str, start: np.ndarray, grip: np.ndarray) -> None:
+    def __init__(self, hand: str, start: np.ndarray, grip: np.ndarray, q0=None, q1=None) -> None:
         self.hand = hand
         self.start = start  # offset from the palm at grab time
         self.grip = grip  # offset the object eases to
+        self.q0, self.q1 = q0, q1  # orientation at grab -> upright (boxes only)
         self.elapsed = 0.0
+
+    def quat(self) -> np.ndarray | None:
+        if self.q0 is None:
+            return None
+        return _slerp(self.q0, self.q1, min(self.elapsed / GRIP_EASE_SECONDS, 1.0))
 
     def offset(self) -> np.ndarray:
         k = min(self.elapsed / GRIP_EASE_SECONDS, 1.0)
@@ -46,6 +87,8 @@ class _Body:
         self.radius = radius
         self.spawn = spawn  # (x, y, z)
         self.mass = mass
+        # Half height when upright (boxes: hy; spheres: r; cylinders: h/2).
+        self.half_h = {"box": lambda: dims[1], "sphere": lambda: dims[0], "cylinder": lambda: dims[1] / 2}[kind]()
 
 
 class PhysicsWorld:
@@ -62,6 +105,10 @@ class PhysicsWorld:
         # object it overlaps is taken out of the world until they separate,
         # so the palm collider does not shove a throw off course.
         self._ghost: dict[str, tuple[int, float]] = {}
+        # Palms whose collider is out of the world: while holding (the held
+        # object is the hand's contact; the palm must not shove a stack it is
+        # lowering a block onto) and as a ghost just after a release.
+        self._palm_out: set[str] = set()
         self._add_table()
 
     # ---- construction -------------------------------------------------
@@ -87,10 +134,11 @@ class PhysicsWorld:
         node = BulletRigidBodyNode(name)
         node.addShape(shape)
         node.setMass(mass)
-        node.setFriction(0.6)
-        node.setRestitution(0.2)
+        stack = name == "box"
+        node.setFriction(0.9 if stack else 0.6)
+        node.setRestitution(0.0 if stack else 0.2)
         node.setLinearDamping(0.05)
-        node.setAngularDamping(0.1)
+        node.setAngularDamping(0.3 if stack else 0.1)
         node.setDeactivationEnabled(False)
         path = self._attach(node, name, pos)
         oid = self._next_id
@@ -137,14 +185,30 @@ class PhysicsWorld:
     def remove_palm(self, hand: str) -> None:
         for oid in [o for o, h in self._held.items() if h.hand == hand]:
             self.release(oid, np.zeros(3))
-        entry = self._palms.pop(hand, None)
-        self._palm_pos.pop(hand, None)
-        ghost = self._ghost.pop(hand, None)
+        self._ghost.pop(hand, None)
+        entry = self._palms.get(hand)
         if entry is not None:
             path, node = entry
-            if ghost is None:  # a ghost palm is already out of the world
+            if hand not in self._palm_out:
                 self.world.removeRigidBody(node)
             path.removeNode()
+        self._palms.pop(hand, None)
+        self._palm_pos.pop(hand, None)
+        self._palm_out.discard(hand)
+
+    def _palm_remove(self, hand: str) -> None:
+        if hand in self._palms and hand not in self._palm_out:
+            self.world.removeRigidBody(self._palms[hand][1])
+            self._palm_out.add(hand)
+
+    def _palm_restore(self, hand: str) -> None:
+        """Put a palm collider back, unless it still holds or ghosts something."""
+        if hand not in self._palm_out or hand not in self._palms or hand in self._ghost:
+            return
+        if any(h.hand == hand for h in self._held.values()):
+            return
+        self.world.attachRigidBody(self._palms[hand][1])
+        self._palm_out.discard(hand)
 
     # ---- grabbing -----------------------------------------------------
     def hold(self, hand: str, obj_id: int) -> bool:
@@ -161,20 +225,85 @@ class PhysicsWorld:
         body.node.setAngularVelocity(Vec3(0, 0, 0))
         body.node.setKinematic(True)
         grip = np.array([0.0, -GRIP_OFFSET_FRACTION * body.radius, 0.0])
-        self._held[obj_id] = _Hold(hand, pos - palm, grip)
+        q0 = q1 = None
+        if body.kind == "box":  # blocks square up level while held
+            q0 = self.pose(obj_id)[1]
+            q1 = _level(q0)
+        self._held[obj_id] = _Hold(hand, pos - palm, grip, q0, q1)
+        self._palm_remove(hand)
         return True
 
     def release(self, obj_id: int, velocity: np.ndarray) -> None:
         body = self._bodies[obj_id]
         h = self._held.pop(obj_id, None)
         if h is not None and h.hand in self._palms:
-            if h.hand not in self._ghost:
-                self.world.removeRigidBody(self._palms[h.hand][1])
+            self._palm_remove(h.hand)
             self._ghost[h.hand] = (obj_id, 0.0)
         body.node.setKinematic(False)
         body.node.setActive(True)
         v = np.asarray(velocity, dtype=float)
+        if body.kind == "box" and float(np.linalg.norm(v)) < PLACE_SPEED:
+            self._place(obj_id)  # slow release: set it down, no throw
+            return
         body.node.setLinearVelocity(Vec3(float(v[0]), float(v[1]), float(v[2])))
+
+    def _place(self, obj_id: int) -> None:
+        """Set a block down at rest, level; if it is over another block and
+        close to its centre, square it onto that block (stack assist)."""
+        body = self._bodies[obj_id]
+        pos, q = self.pose(obj_id)
+        q = _level(q)
+        under = self._support_under(obj_id, pos)
+        if under is not None:
+            ob = self._bodies[under]
+            opos, oq = self.pose(under)
+            if float(np.hypot(pos[0] - opos[0], pos[2] - opos[2])) <= STACK_SNAP:
+                pos = np.array([opos[0], opos[1] + ob.half_h + body.half_h + 0.001, opos[2]])
+                q = _level(oq)
+        body.np.setPos(*pos)
+        body.np.setQuat(Quat(*(float(c) for c in q)))
+        body.node.setLinearVelocity(Vec3(0, 0, 0))
+        body.node.setAngularVelocity(Vec3(0, 0, 0))
+
+    def _support_under(self, obj_id: int, pos: np.ndarray) -> int | None:
+        """The highest other resting object whose footprint is under pos."""
+        body = self._bodies[obj_id]
+        best, best_top = None, -np.inf
+        for oid, ob in self._bodies.items():
+            if oid == obj_id or oid in self._held:
+                continue
+            opos = np.array(ob.np.getPos(), dtype=float)
+            reach = 0.9 * (ob.radius if ob.kind != "box" else max(ob.dims[0], ob.dims[2])) + 0.5 * body.radius
+            if abs(pos[0] - opos[0]) > reach or abs(pos[2] - opos[2]) > reach:
+                continue
+            top = opos[1] + ob.half_h
+            if top <= pos[1] + 1e-3 and top > best_top:
+                best, best_top = oid, top
+        return best
+
+    def stack_height(self) -> int:
+        """Tallest column of resting blocks (1 = a block on the table)."""
+        boxes = [
+            (oid, b) for oid, b in self._bodies.items()
+            if b.kind == "box" and oid not in self._held
+            and float(np.linalg.norm(np.array(b.node.getLinearVelocity()))) < 0.05
+        ]
+        boxes.sort(key=lambda ob: ob[1].np.getY())
+        height: dict[int, int] = {}
+        for oid, b in boxes:
+            p = np.array(b.np.getPos(), dtype=float)
+            bottom = p[1] - b.half_h
+            h = 1 if bottom < 0.01 else 0
+            for uid, ub in boxes:
+                if uid not in height:
+                    continue
+                up = np.array(ub.np.getPos(), dtype=float)
+                if abs(up[1] + ub.half_h - bottom) < 0.012 and abs(up[0] - p[0]) < ub.dims[0] + b.dims[0] - 0.01 \
+                        and abs(up[2] - p[2]) < ub.dims[2] + b.dims[2] - 0.01:
+                    h = max(h, height[uid] + 1)
+            if h:
+                height[oid] = h
+        return max(height.values(), default=0)
 
     # ---- simulation ---------------------------------------------------
     def step(self, dt: float) -> None:
@@ -185,10 +314,24 @@ class PhysicsWorld:
             h.elapsed += max(dt, 0.0)
             body = self._bodies[oid]
             pos = palm + h.offset()
+            q = h.quat()
             # Over the table a held object never sinks into or below it.
             r = body.radius
+            floor = body.half_h if q is not None else r
             if TABLE_X[0] - r <= pos[0] <= TABLE_X[1] + r and TABLE_Z[0] - r <= pos[2] <= TABLE_Z[1] + r:
-                pos[1] = max(pos[1], r)
+                pos[1] = max(pos[1], floor)
+            if q is not None:
+                # A held block hovers on whatever is under it instead of
+                # shoving down into a stack.
+                # "Under" is judged from where the block was last frame, so a
+                # fast downward move cannot skip past the top of a stack.
+                last_bottom = body.np.getY() - body.half_h
+                under = self._support_under(oid, np.array([pos[0], last_bottom + 0.01, pos[2]]))
+                if under is not None:
+                    ub = self._bodies[under]
+                    top = ub.np.getY() + ub.half_h
+                    pos[1] = max(pos[1], top + body.half_h + HOVER_GAP)
+                body.np.setQuat(Quat(*(float(c) for c in q)))
             body.np.setPos(*pos)
         self.world.doPhysics(dt, 8, PHYSICS_DT)
         self._update_ghosts(dt)
@@ -206,13 +349,14 @@ class PhysicsWorld:
             ) > body.radius + PALM_RADIUS
             if apart or t >= GHOST_MAX_SECONDS or oid in self._held:
                 del self._ghost[hand]
-                if hand in self._palms:
-                    self.world.attachRigidBody(self._palms[hand][1])
+                self._palm_restore(hand)
             else:
                 self._ghost[hand] = (oid, t)
 
     def _respawn(self, oid: int, body: _Body) -> None:
-        self._held.pop(oid, None)
+        h = self._held.pop(oid, None)
+        if h is not None:
+            self._palm_restore(h.hand)
         body.node.setKinematic(False)
         body.np.setPos(*body.spawn)
         body.np.setQuat(Quat.identQuat())
@@ -222,7 +366,10 @@ class PhysicsWorld:
         body.node.setActive(True)
 
     def reset(self) -> None:
+        hands = {h.hand for h in self._held.values()}
         self._held.clear()
+        for hand in hands:
+            self._palm_restore(hand)
         for oid, body in self._bodies.items():
             self._respawn(oid, body)
 
@@ -252,11 +399,13 @@ class PhysicsWorld:
 
 
 def default_scene(world: PhysicsWorld) -> list[int]:
+    """Stacking set: 7 cubes along the front, 2 planks for bridges and 2
+    balls (for throwing) along the back."""
     ids: list[int] = []
-    for x in (-0.36, -0.12, 0.12, 0.36):
+    for x in (-0.36, -0.24, -0.12, 0.0, 0.12, 0.24, 0.36):
         ids.append(world.add_box((0.04, 0.04, 0.04), (x, 0.04, -0.15)))
-    for x in (-0.3, -0.1, 0.1, 0.3):
-        ids.append(world.add_sphere(0.04, (x, 0.04, 0.0)))
     for x in (-0.2, 0.2):
-        ids.append(world.add_cylinder(0.035, 0.1, (x, 0.05, 0.15)))
+        ids.append(world.add_box((0.1, 0.02, 0.04), (x, 0.02, 0.15)))
+    for x in (-0.45, 0.45):
+        ids.append(world.add_sphere(0.04, (x, 0.04, 0.15)))
     return ids

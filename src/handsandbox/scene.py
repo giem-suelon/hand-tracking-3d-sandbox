@@ -54,6 +54,13 @@ OBJECT_COLORS = {
     "sphere": color.rgb32(80, 190, 110),
     "cylinder": color.rgb32(230, 200, 60),
 }
+# Stacking cubes get a colour each; non-cube boxes are wooden planks.
+BLOCK_COLORS = [
+    color.rgb32(230, 75, 70), color.rgb32(245, 150, 55), color.rgb32(240, 205, 60),
+    color.rgb32(95, 190, 95), color.rgb32(70, 165, 225), color.rgb32(120, 105, 215),
+    color.rgb32(215, 100, 180),
+]
+PLANK_COLOR = color.rgb32(190, 140, 90)
 HIGHLIGHT_COLOR = color.white
 
 
@@ -161,15 +168,23 @@ class SceneView:
 
         self._objects: dict[int, Entity] = {}
         self._base_colors: dict[int, object] = {}
+        cubes = 0
         for info in world.objects():
             kind, dims = world.shape_info(info.id)
+            tint = OBJECT_COLORS[kind]
+            if kind == "box":
+                if max(dims) - min(dims) < 1e-6:
+                    tint = BLOCK_COLORS[cubes % len(BLOCK_COLORS)]
+                    cubes += 1
+                else:
+                    tint = PLANK_COLOR
             scale = _render_scale(kind, dims)
             model = "cube" if kind == "box" else "sphere"
             if kind == "cylinder":
                 model = Cylinder(resolution=20, radius=0.5, start=-0.5, height=1)
-            e = Entity(model=model, scale=scale, color=OBJECT_COLORS[kind], shader=lit_with_shadows_shader)
+            e = Entity(model=model, scale=scale, color=tint, shader=lit_with_shadows_shader)
             self._objects[info.id] = e
-            self._base_colors[info.id] = OBJECT_COLORS[kind]
+            self._base_colors[info.id] = tint
         self._highlight: set[int] = set()
 
         self._hands = {name: _HandView(tint) for name, tint in HAND_COLORS.items()}
@@ -295,10 +310,12 @@ class SceneView:
         self._set_text(self.message, text or "")
         self.message.enabled = bool(text)
 
-    def set_hud(self, fps: float, detection_fps: float, predictor: str, latency_ms: float = 0.0) -> None:
+    def set_hud(self, fps: float, detection_fps: float, predictor: str, latency_ms: float = 0.0,
+                stack: int = 0, best_stack: int = 0) -> None:
         latency = f"{latency_ms:5.0f} ms" if latency_ms > 0 else "    -"
         self._set_text(
             self.hud,
+            f"Stack {stack}   best {best_stack}\n"
             f"FPS {fps:5.1f}\nDetection {detection_fps:5.1f}\nLatency {latency}\n"
             f"Gestures: {predictor}\nR reset  C calibrate  V camera  F view  Esc quit",
         )

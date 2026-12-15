@@ -162,6 +162,7 @@ class Sandbox:
         self._flash: str | None = None
         self._flash_left = 0.0
         self._tracker_error: str | None = None
+        self.best_stack = 0
         self.show_camera = True  # V toggles the camera preview
         self._preview_id: object = None
 
@@ -368,11 +369,15 @@ class Sandbox:
         self._hud_timer -= raw_dt
         if self._hud_timer <= 0:
             self._hud_timer = HUD_INTERVAL
+            stack = self.world.stack_height()
+            self.best_stack = max(self.best_stack, stack)
             view.set_hud(
                 self.fps,
                 float(getattr(self.source, "fps", 0.0)),
                 self.predictor_name,
                 latency_ms=self.latency_ms,
+                stack=stack,
+                best_stack=self.best_stack,
             )
 
 

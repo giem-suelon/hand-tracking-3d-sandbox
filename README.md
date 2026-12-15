@@ -92,6 +92,7 @@ camera, then as far back as is comfortable.
 |---|---|
 | Close hand or pinch near a lit-up object | grab |
 | Open hand | release; swing first to throw |
+| Open slowly over a block | place it: it is set down gently and squared onto the block under it |
 | R | reset the scene |
 | C | recalibrate depth |
 | V | show or hide the camera preview (your image with the detected hand skeleton, bottom-right) |

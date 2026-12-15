@@ -36,6 +36,11 @@ CLUTCH_OFFSET_FADE = 3.0  # s
 CLUTCH_MAX_OFFSET = 0.15  # m
 VELOCITY_WINDOW = 0.1
 PHYSICS_DT = 1 / 120
+# Stacking: letting go slower than PLACE_SPEED sets a block down gently (no
+# throw); a block set down within STACK_SNAP of the centre of the block under
+# it is squared onto it.
+PLACE_SPEED = 0.5  # m/s
+STACK_SNAP = 0.035  # m
 
 # Resolved against the repo root (this file is src/handsandbox/config.py), so
 # the app and tools find them whatever the current directory is.
