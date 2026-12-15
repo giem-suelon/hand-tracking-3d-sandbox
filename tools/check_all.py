@@ -34,7 +34,7 @@ def main() -> int:
         run("unit tests", [PY, "-m", "pytest", "-q"]),
         run("secret scan (all tracked files)", [PY, "tools/check_secrets.py", "--all"]),
     ]
-    recordings = sorted((ROOT / "recordings").glob("*.npz"))
+    recordings = sorted((ROOT / "recordings").glob("*.npz"), key=lambda p: p.stat().st_mtime)
     if (ROOT / "src/handsandbox/app.py").exists() and recordings:
         results.append(
             run(
