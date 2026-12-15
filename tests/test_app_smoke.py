@@ -145,8 +145,20 @@ class _StubView:
     def set_highlight(self, ids):
         pass
 
-    def show_message(self, text):
+    def show_message(self, text, warn=False):
         self.messages.append(text)
+
+    def show_calibration(self, card):
+        self.calibration = card
+
+    def toggle_stats(self):
+        pass
+
+    def show_hints(self):
+        pass
+
+    def update_ui(self, dt):
+        pass
 
     def set_hud(self, *a, **k):
         self.hud = (a, k)
@@ -302,7 +314,10 @@ def test_choose_calibration_flags(monkeypatch, tmp_path, capsys):
     assert (got.near_size, got.far_size) == (3000.0, 1500.0)
     got = app.choose_calibration(app.parse_args(["--replay", "x.npz", "--default-calibration"]))
     assert (got.near_size, got.far_size) == app.DEFAULT_CALIBRATION
+    assert app.choose_calibration(app.parse_args([])) is None  # webcam: always calibrate at launch
     assert app.choose_calibration(app.parse_args(["--recalibrate"])) is None
+    got = app.choose_calibration(app.parse_args(["--skip-calibration"]))
+    assert (got.near_size, got.far_size) == (3000.0, 1500.0)
     capsys.readouterr()
     got = app.choose_calibration(app.parse_args(["--replay", "x.npz", "--recalibrate"]))
     assert got is not None

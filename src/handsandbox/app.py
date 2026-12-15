@@ -63,6 +63,10 @@ class CalibrationScreen:
         "near": "Hold your open hand close to the camera",
         "far": "Now hold it as far back as is comfortable",
     }
+    CARD = {
+        "near": ("Reach in close", "Hold one open hand, palm to the camera, as close as you will reach while playing."),
+        "far": ("Now pull back", "Same open hand, as far back from the camera as is comfortable."),
+    }
 
     def __init__(self, seconds: float = 2.0, settle: float = 1.5, error_seconds: float = 4.0):
         self.seconds = seconds
@@ -103,6 +107,24 @@ class CalibrationScreen:
             self.error = str(exc)
             self._error_left = self.error_seconds
             return None
+
+    @property
+    def card(self):
+        """What the calibration card shows (see ui.CalibrationCard)."""
+        from handsandbox.ui import CalibrationCard
+
+        step = 1 if self.phase == "near" else 2
+        title, detail = self.CARD[self.phase]
+        if self.error is not None:
+            return CalibrationCard(step, 2, "Let's try that again", self.error, 0.0,
+                                   "Restarting in a moment...", "warn")
+        if self._elapsed < self.settle:
+            return CalibrationCard(step, 2, title, detail, 0.0, "Get ready...", "muted")
+        if not self._seen_hand:
+            return CalibrationCard(step, 2, title, detail, self._collected / self.seconds,
+                                   "No hand in view. Hold one open hand up to the camera.", "warn")
+        return CalibrationCard(step, 2, title, detail, self._collected / self.seconds,
+                               "Hold still...", "ink")
 
     @property
     def message(self) -> str:
@@ -175,6 +197,10 @@ class Sandbox:
             self.grab = GrabController()
         elif key == "f":
             self.set_first_person(not self.first_person)
+        elif key == "tab":
+            self.view.toggle_stats()
+        elif key == "h":
+            self.view.show_hints()
         elif key == "v":
             self.show_camera = not self.show_camera
             self._preview_id = None
@@ -357,14 +383,16 @@ class Sandbox:
             self._flash_left -= raw_dt
             if self._flash_left <= 0:
                 self._flash = None
+        view.show_calibration(self.calib_screen.card if self.calib_screen is not None else None)
         if self._tracker_error is not None:
-            view.show_message(self._tracker_error)
+            view.show_message(self._tracker_error, warn=True)
         elif getattr(self.source, "stalled", False):
-            view.show_message(STALLED_MESSAGE)
+            view.show_message(STALLED_MESSAGE, warn=True)
         elif self.calib_screen is not None:
-            view.show_message(self.calib_screen.message)
+            view.show_message(None)
         else:
             view.show_message(self._flash)
+        view.update_ui(raw_dt)
 
         self._hud_timer -= raw_dt
         if self._hud_timer <= 0:
@@ -388,7 +416,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m handsandbox", description=__doc__.splitlines()[0])
     p.add_argument("--replay", metavar="PATH", help="play a recorded session instead of the webcam")
     p.add_argument("--camera", type=int, default=0, metavar="N", help="webcam index (default 0)")
-    p.add_argument("--recalibrate", action="store_true", help="run the depth calibration screen")
+    p.add_argument("--recalibrate", action="store_true", help=argparse.SUPPRESS)  # calibration always runs now
+    p.add_argument(
+        "--skip-calibration",
+        action="store_true",
+        help="reuse the saved calibration instead of calibrating at launch (development)",
+    )
     p.add_argument(
         "--smoke",
         type=float,
@@ -409,18 +442,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def choose_calibration(args: argparse.Namespace) -> Calibration | None:
-    """Calibration to start with; None means: run the calibration screen."""
+    """Calibration to start with; None means: run the calibration screen.
+
+    With the webcam, calibration runs on every launch: lighting, seating
+    distance and camera angle change between sessions, and depth depends on
+    all of them. ``--skip-calibration`` reuses the saved one (development).
+    Replays and smoke runs cannot calibrate and use the saved/default one.
+    """
     replay = args.replay is not None
     if replay and args.recalibrate:
         print("Note: --recalibrate is ignored with --replay (calibration needs the webcam).")
-    if args.recalibrate and not (replay or args.smoke is not None):
-        return None
     if args.default_calibration:
         return Calibration(*DEFAULT_CALIBRATION)
-    calibration = load_calibration(config.CALIBRATION_PATH)
-    if calibration is None and (replay or args.smoke is not None):
-        calibration = Calibration(*DEFAULT_CALIBRATION)
-    return calibration
+    if not (replay or args.smoke is not None):
+        if not args.skip_calibration:
+            return None
+        saved = load_calibration(config.CALIBRATION_PATH)
+        if saved is None:
+            print("Note: no saved calibration yet; calibrating now.")
+        return saved
+    return load_calibration(config.CALIBRATION_PATH) or Calibration(*DEFAULT_CALIBRATION)
 
 
 def run(args: argparse.Namespace) -> int:

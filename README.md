@@ -97,11 +97,13 @@ camera, then as far back as is comfortable.
 | C | recalibrate depth |
 | V | show or hide the camera preview (your image with the detected hand skeleton, bottom-right) |
 | F | switch between first-person view (default: reaching toward the screen reaches into the scene) and the overview from across the table (mirror-like depth) |
+| Tab | show or hide performance stats (FPS, detection rate, latency) |
+| H | show the key hints again (they fade after a few seconds) |
 | Esc | quit |
 
 Options:
 - `--camera N` picks another webcam.
-- `--recalibrate` runs the calibration again.
+- Calibration runs every time the app opens with the webcam (lighting and seating change between sessions). `--skip-calibration` reuses the last one.
 - `--replay FILE.npz` plays a recorded session instead of the camera.
 - `--rules` uses the rule-based gesture classifier instead of a trained model.
 - `--default-calibration` ignores `calibration.json` and uses a default calibration.

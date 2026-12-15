@@ -27,6 +27,7 @@ from ursina.shaders import lit_with_shadows_shader, unlit_shader
 from handsandbox.config import LOST_HOLD_SECONDS, TABLE_X, TABLE_Z
 from handsandbox.physics import PhysicsWorld
 from handsandbox.types import HandState
+from handsandbox.ui import PAPER, Overlay
 
 # MediaPipe hand skeleton (21 landmarks).
 BONES = (
@@ -192,25 +193,15 @@ class SceneView:
         # Shadow discs: flat translucent circles just above the table top.
         self._shadow_pool: list[Entity] = []
 
-        # HUD (top-left corner) and a centred message line.
-        self.hud = Text(
-            text="",
-            position=window.top_left + (0.02, -0.02),
-            origin=(-0.5, 0.5),
-            scale=0.9,
-        )
-        self.message = Text(
-            text="",
-            position=(0, 0.3),
-            origin=(0, 0),
-            scale=1.3,
-        )
-        self.message.enabled = False
+        self.overlay = Overlay()
 
         # Camera preview (bottom-right corner): a quad whose texture is
         # refreshed from the latest camera frame. Hidden until a frame arrives.
         self._preview_tex: PandaTexture | None = None
-        self.preview = Entity(parent=camera.ui, model="quad", enabled=False)
+        self.preview = Entity(parent=camera.ui, model="quad", enabled=False, z=-0.02)
+        self.preview_frame = Entity(parent=camera.ui, model="quad", color=PAPER, enabled=False, z=-0.01)
+        self.preview_label = Text(parent=camera.ui, text="CAMERA  ·  V", color=PAPER, scale=0.7,
+                                  origin=(0.5, -0.5), enabled=False)
         self.sync_objects(world)
 
     # ---- camera --------------------------------------------------------
@@ -295,37 +286,32 @@ class SceneView:
             disc.enabled = False
 
     # ---- overlay -------------------------------------------------------
-    @staticmethod
-    def _set_text(t: Text, text: str) -> None:
-        """Set text and refit its backdrop (Ursina does not resize it itself)."""
-        if t.text == text:
-            return
-        t.text = text
-        if text:
-            t.create_background()
-        else:
-            t.background = False
+    def show_message(self, text: str | None, warn: bool = False) -> None:
+        self.overlay.toast(text, warn=warn)
 
-    def show_message(self, text: str | None) -> None:
-        self._set_text(self.message, text or "")
-        self.message.enabled = bool(text)
+    def show_calibration(self, card) -> None:
+        self.overlay.calibration(card)
+
+    def toggle_stats(self) -> None:
+        self.overlay.toggle_stats()
+
+    def show_hints(self) -> None:
+        self.overlay.show_hints()
+
+    def update_ui(self, dt: float) -> None:
+        self.overlay.update(dt)
 
     def set_hud(self, fps: float, detection_fps: float, predictor: str, latency_ms: float = 0.0,
                 stack: int = 0, best_stack: int = 0) -> None:
-        latency = f"{latency_ms:5.0f} ms" if latency_ms > 0 else "    -"
-        self._set_text(
-            self.hud,
-            f"Stack {stack}   best {best_stack}\n"
-            f"FPS {fps:5.1f}\nDetection {detection_fps:5.1f}\nLatency {latency}\n"
-            f"Gestures: {predictor}\nR reset  C calibrate  V camera  F view  Esc quit",
-        )
+        self.overlay.set_stack(stack, best_stack)
+        self.overlay.set_stats(fps, detection_fps, latency_ms, predictor)
 
     PREVIEW_HEIGHT = 0.34  # fraction of the window height
 
     def set_preview(self, image: np.ndarray | None) -> None:
         """Show a BGR uint8 image in the bottom-right corner, or hide it (None)."""
         if image is None:
-            self.preview.enabled = False
+            self.preview.enabled = self.preview_frame.enabled = self.preview_label.enabled = False
             return
         h, w = image.shape[:2]
         tex = self._preview_tex
@@ -338,9 +324,14 @@ class SceneView:
             pw = ph * w / h
             self.preview.scale = (pw, ph)
             self.preview.position = (
-                window.aspect_ratio / 2 - pw / 2 - 0.015,
-                -0.5 + ph / 2 + 0.015,
+                window.aspect_ratio / 2 - pw / 2 - 0.02,
+                -0.5 + ph / 2 + 0.02,
+                -0.02,
             )
+            b = 0.006  # paper frame, like a printed photo
+            self.preview_frame.scale = (pw + 2 * b, ph + 2 * b)
+            self.preview_frame.position = (self.preview.x, self.preview.y, -0.01)
+            self.preview_label.position = (self.preview.x + pw / 2, self.preview.y + ph / 2 + b + 0.006)
         # Panda3D wants BGR rows bottom-up; OpenCV gives BGR rows top-down.
         tex.setRamImage(np.ascontiguousarray(image[::-1]).tobytes())
-        self.preview.enabled = True
+        self.preview.enabled = self.preview_frame.enabled = self.preview_label.enabled = True
