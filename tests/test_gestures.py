@@ -94,3 +94,58 @@ def test_load_predictor_falls_back_to_rules(tmp_path):
     bad = tmp_path / "bad.joblib"
     bad.write_text("not a model")
     assert isinstance(classifier.load_predictor(str(bad)), classifier.RuleClassifier)
+
+
+def test_wrong_feature_count_model_falls_back(tmp_path):
+    import joblib
+    from sklearn.ensemble import RandomForestClassifier
+
+    m = RandomForestClassifier(n_estimators=3).fit(np.random.rand(20, 5), np.array(GESTURES * 5))
+    path = tmp_path / "wrong.joblib"
+    joblib.dump(m, path)
+    assert isinstance(classifier.load_predictor(str(path)), classifier.RuleClassifier)
+
+
+def test_unknown_classes_model_falls_back(tmp_path):
+    import joblib
+    from sklearn.ensemble import RandomForestClassifier
+
+    m = RandomForestClassifier(n_estimators=3).fit(np.random.rand(20, N_FEATURES), np.array(["a", "b"] * 10))
+    path = tmp_path / "cls.joblib"
+    joblib.dump(m, path)
+    assert isinstance(classifier.load_predictor(str(path)), classifier.RuleClassifier)
+
+
+def test_nan_landmarks_return_valid_label(tmp_path):
+    _write_sessions(tmp_path)
+    train(str(tmp_path), str(tmp_path / "g.joblib"))
+    pred = classifier.load_predictor(str(tmp_path / "g.joblib"))
+    assert isinstance(pred, classifier.TrainedClassifier)
+    bad = np.full((21, 3), np.nan)
+    label, conf = pred.predict(bad, "Right")
+    assert label in GESTURES and np.isfinite(conf)
+    assert classifier.RuleClassifier().predict(bad, "Right")[0] in GESTURES
+
+
+def test_degenerate_palm_features_finite_or_clear_error():
+    f = extract_features(np.zeros((21, 3)), "Right")
+    assert f.shape == (N_FEATURES,) and np.all(np.isfinite(f))
+    with pytest.raises(ValueError):
+        extract_features(np.full((21, 3), np.nan), "Right")
+
+
+def test_invalid_handedness_raises():
+    with pytest.raises(ValueError):
+        extract_features(make_pose("open"), "left")
+
+
+def test_save_samples_length_mismatch(tmp_path):
+    with pytest.raises(ValueError):
+        dataset.save_samples(str(tmp_path / "x.npz"), np.zeros((3, 21, 3)), ["open"] * 2, ["Right"] * 3, "s")
+
+
+def test_loso_and_latency_with_three_sessions(tmp_path):
+    _write_sessions(tmp_path, n_sessions=3, per=20)
+    res = train(str(tmp_path), str(tmp_path / "g.joblib"))
+    assert res["loso"]["n_sessions"] == 3 and res["loso"]["mean"] >= 0.9
+    assert res["latency_ms"]["model"] > 0 and "refit" in res["note"]

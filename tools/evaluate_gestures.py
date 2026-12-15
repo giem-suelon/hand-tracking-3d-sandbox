@@ -32,13 +32,20 @@ def _table(title: str, block: dict, labels: list[str]) -> str:
 
 
 def evaluate(data_dir: str, out_dir: str, seed: int = 0) -> dict:
-    res, _, _ = evaluate_split(data_dir, seed)
+    res = evaluate_split(data_dir, seed)
     labels = res["labels"]
     os.makedirs(out_dir, exist_ok=True)
-    md = ["# Gesture classifier evaluation", "",
-          f"Held-out sessions: {', '.join(res['test_sessions'])} "
-          f"({res['n_test']} test samples, {res['n_train']} train).", "",
-          _table("Random forest", res["model"], labels), _table("Rule baseline", res["rules"], labels)]
+    md = ["# Gesture classifier evaluation", ""]
+    if "loso" in res:
+        lo = res["loso"]
+        md += [f"**Headline: leave-one-session-out accuracy {lo['mean']:.3f} +/- {lo['std']:.3f}** "
+               f"over {lo['n_sessions']} sessions (random forest).", ""]
+    md += [f"The tables below come from the held-out session(s) {', '.join(res['test_sessions'])} "
+           f"({res['n_test']} test samples, {res['n_train']} train). The deployed model "
+           "(`models/gestures.joblib`) is refit on all sessions, so it is not the model measured here.", "",
+           "Mean per-sample predict latency (features + inference): "
+           f"random forest {res['latency_ms']['model']:.3f} ms, rules {res['latency_ms']['rules']:.4f} ms.", "",
+           _table("Random forest", res["model"], labels), _table("Rule baseline", res["rules"], labels)]
     with open(os.path.join(out_dir, "gestures.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(md))
     fig, axes = plt.subplots(1, 2, figsize=(9, 4))

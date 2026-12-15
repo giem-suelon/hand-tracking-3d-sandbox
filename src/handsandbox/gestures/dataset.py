@@ -12,6 +12,11 @@ from .features import N_FEATURES, extract_features
 
 def save_samples(path, landmarks, labels, handedness, session_id: str) -> None:
     landmarks = np.asarray(landmarks, dtype=np.float32).reshape(-1, 21, 3)
+    n = len(landmarks)
+    if not (len(labels) == len(handedness) == n):
+        raise ValueError(
+            f"length mismatch: {n} landmarks, {len(labels)} labels, {len(handedness)} handedness"
+        )
     parent = os.path.dirname(str(path))
     if parent:
         os.makedirs(parent, exist_ok=True)

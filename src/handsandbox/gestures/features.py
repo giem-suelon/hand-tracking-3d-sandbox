@@ -16,7 +16,11 @@ def _unit(v: np.ndarray) -> np.ndarray:
 
 def normalize(world_landmarks: np.ndarray, handedness: str) -> np.ndarray:
     """Mirror left hands, centre on the wrist, align palm axes and scale to palm length."""
+    if handedness not in ("Left", "Right"):
+        raise ValueError(f"handedness must be 'Left' or 'Right', got {handedness!r}")
     pts = np.asarray(world_landmarks, dtype=float).reshape(21, 3).copy()
+    if not np.all(np.isfinite(pts)):
+        raise ValueError("landmarks contain NaN or infinite values")
     if handedness == "Left":
         pts[:, 0] *= -1.0
     pts -= pts[0]
