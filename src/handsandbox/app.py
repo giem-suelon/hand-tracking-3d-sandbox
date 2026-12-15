@@ -29,6 +29,7 @@ from handsandbox.depth import (
 from handsandbox.gestures.classifier import RuleClassifier, TrainedClassifier, load_predictor
 from handsandbox.hand_state import HandStateBuilder
 from handsandbox.interaction import GrabController
+from handsandbox.preview import draw_preview
 from handsandbox.tracking import HandTracker, ReplaySource
 from handsandbox.types import CameraUnavailable, Grab, HandFrame, HandState, Release
 
@@ -160,6 +161,8 @@ class Sandbox:
         self._flash: str | None = None
         self._flash_left = 0.0
         self._tracker_error: str | None = None
+        self.show_camera = True  # V toggles the camera preview
+        self._preview_id: object = None
 
     # ---- input ---------------------------------------------------------
     def on_key(self, key: str) -> None:
@@ -168,6 +171,9 @@ class Sandbox:
         elif key == "r":
             self.world.reset()  # clears held objects; palms stay
             self.grab = GrabController()
+        elif key == "v":
+            self.show_camera = not self.show_camera
+            self._preview_id = None
         elif key == "c":
             if self.can_calibrate:
                 self.start_calibration()
@@ -300,6 +306,26 @@ class Sandbox:
         self._tracker_error = f"Hand tracking stopped: {err}"
         self._drop_hands()
 
+    def _render_preview(self) -> None:
+        """Camera image with the detected skeleton, refreshed once per new
+        detection. Replays have no camera image, so nothing is shown."""
+        get_frame = getattr(self.source, "latest_frame", None)
+        if not self.show_camera or get_frame is None:
+            self.view.set_preview(None)
+            return
+        fid = getattr(self.source, "frame_id", None)
+        if fid is not None and fid == self._preview_id:
+            return
+        frame = get_frame()
+        if frame is None:
+            return
+        self._preview_id = fid
+        shown = self._preview_hands if self.calib_screen is not None else self.hands
+        gestures = {h.handedness: h.gesture for h in shown.values()}
+        if self.calib_screen is not None:
+            gestures = {}
+        self.view.set_preview(draw_preview(frame, self.source.latest(), gestures))
+
     def _render(self, raw_dt: float) -> None:
         view = self.view
         view.sync_objects(self.world)
@@ -307,6 +333,7 @@ class Sandbox:
         view.draw_hands(shown)
         view.draw_shadows(shown, self.world)
         view.set_highlight(self.grab.highlighted().values())
+        self._render_preview()
 
         if self._flash is not None:
             self._flash_left -= raw_dt

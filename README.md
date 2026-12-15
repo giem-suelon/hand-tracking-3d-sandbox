@@ -84,6 +84,7 @@ camera, then as far back as is comfortable.
 | Open hand | release; swing first to throw |
 | R | reset the scene |
 | C | recalibrate depth |
+| V | show or hide the camera preview (your image with the detected hand skeleton, bottom-right) |
 | Esc | quit |
 
 Options:

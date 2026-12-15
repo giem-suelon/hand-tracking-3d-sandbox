@@ -10,13 +10,14 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from panda3d.core import LQuaternion, Vec3
+from panda3d.core import LQuaternion, Texture as PandaTexture, Vec3
 from ursina import (
     AmbientLight,
     Cylinder,
     DirectionalLight,
     Entity,
     Text,
+    Texture as UrsinaTexture,
     camera,
     color,
     window,
@@ -186,6 +187,11 @@ class SceneView:
             scale=1.3,
         )
         self.message.enabled = False
+
+        # Camera preview (bottom-right corner): a quad whose texture is
+        # refreshed from the latest camera frame. Hidden until a frame arrives.
+        self._preview_tex: PandaTexture | None = None
+        self.preview = Entity(parent=camera.ui, model="quad", enabled=False)
         self.sync_objects(world)
 
     # ---- objects -------------------------------------------------------
@@ -265,5 +271,30 @@ class SceneView:
         self._set_text(
             self.hud,
             f"FPS {fps:5.1f}\nDetection {detection_fps:5.1f}\nLatency {latency}\n"
-            f"Gestures: {predictor}\nR reset  C calibrate  Esc quit",
+            f"Gestures: {predictor}\nR reset  C calibrate  V camera  Esc quit",
         )
+
+    PREVIEW_HEIGHT = 0.34  # fraction of the window height
+
+    def set_preview(self, image: np.ndarray | None) -> None:
+        """Show a BGR uint8 image in the bottom-right corner, or hide it (None)."""
+        if image is None:
+            self.preview.enabled = False
+            return
+        h, w = image.shape[:2]
+        tex = self._preview_tex
+        if tex is None or tex.getXSize() != w or tex.getYSize() != h:
+            tex = PandaTexture("camera-preview")
+            tex.setup2dTexture(w, h, PandaTexture.T_unsigned_byte, PandaTexture.F_rgb)
+            self._preview_tex = tex
+            self.preview.texture = UrsinaTexture(tex)
+            ph = self.PREVIEW_HEIGHT
+            pw = ph * w / h
+            self.preview.scale = (pw, ph)
+            self.preview.position = (
+                window.aspect_ratio / 2 - pw / 2 - 0.015,
+                -0.5 + ph / 2 + 0.015,
+            )
+        # Panda3D wants BGR rows bottom-up; OpenCV gives BGR rows top-down.
+        tex.setRamImage(np.ascontiguousarray(image[::-1]).tobytes())
+        self.preview.enabled = True

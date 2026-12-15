@@ -125,6 +125,10 @@ class _StubView:
         self.messages = []
         self.drawn = []
         self.hud = None
+        self.previews = []
+
+    def set_preview(self, image):
+        self.previews.append(None if image is None else image.shape)
 
     def sync_objects(self, world):
         pass
@@ -422,3 +426,27 @@ def test_smoke_exits_1_when_the_loop_raises(replay_file):
     )
     assert r.returncode == 1, r.stdout[-2000:] + r.stderr[-4000:]
     assert "injected failure" in r.stderr
+
+
+def test_camera_preview_shows_frames_and_v_toggles_it(sandbox):
+    import numpy as np
+
+    sb, src = sandbox
+    src.frame_id = 0
+    src.latest_frame = lambda: np.zeros((480, 640, 3), np.uint8)
+    sb.tick(1 / 30)
+    assert sb.view.previews[-1] == (240, 320, 3)
+    sb.tick(1 / 30)  # same frame_id: no redundant redraw
+    assert len(sb.view.previews) == 1
+    sb.on_key("v")
+    sb.tick(1 / 30)
+    assert sb.view.previews[-1] is None
+    sb.on_key("v")
+    sb.tick(1 / 30)
+    assert sb.view.previews[-1] == (240, 320, 3)
+
+
+def test_replay_without_camera_image_hides_preview(sandbox):
+    sb, _ = sandbox  # _ListSource has no latest_frame
+    sb.tick(1 / 30)
+    assert sb.view.previews[-1] is None

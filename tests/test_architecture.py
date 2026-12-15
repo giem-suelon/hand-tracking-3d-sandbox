@@ -17,6 +17,7 @@ CORE_MODULES = (
     "handsandbox.gestures.dataset",
     "handsandbox.gestures.classifier",
     "handsandbox.interaction",
+    "handsandbox.preview",
 )
 
 _SCRIPT = """
