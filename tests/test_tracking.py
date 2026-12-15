@@ -1,3 +1,4 @@
+import os
 import time
 
 import numpy as np
@@ -188,22 +189,46 @@ class _NoHands:
         pass
 
 
-def test_tracker_requests_small_buffer_and_mjpg(monkeypatch):
+def test_tracker_requests_small_buffer_and_30fps(monkeypatch):
     import cv2
 
     cap = _RecordingCap()
-    monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: cap)
+    opened = []
+    monkeypatch.setattr(cv2, "VideoCapture", lambda i, b: opened.append(b) or cap)
     monkeypatch.setattr(HandTracker, "_make_landmarker", lambda self: _NoHands())
     tracker = HandTracker()
     tracker.start()
     try:
+        assert opened[0] == (cv2.CAP_MSMF if os.name == "nt" else cv2.CAP_ANY)
         assert (cv2.CAP_PROP_BUFFERSIZE, 1) in cap.calls
-        assert (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")) in cap.calls
+        assert (cv2.CAP_PROP_FPS, 30) in cap.calls
         deadline = time.time() + 2
         while time.time() < deadline and tracker.frame_id < 3:
             time.sleep(0.01)
         assert tracker.frame_id >= 3  # counts detections, even with no hands
         assert not tracker.stalled
+    finally:
+        tracker.stop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="backend fallback is Windows-only")
+def test_tracker_falls_back_to_directshow_with_mjpg(monkeypatch):
+    import cv2
+
+    import handsandbox.tracking as tracking
+
+    dead = _RecordingCap(fail_after=0)  # Media Foundation opens but gives no frames
+    good = _RecordingCap()
+    caps = {cv2.CAP_MSMF: dead, cv2.CAP_DSHOW: good}
+    monkeypatch.setattr(tracking, "_FIRST_FRAME_TIMEOUT", 0.2)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda i, b: caps[b])
+    monkeypatch.setattr(HandTracker, "_make_landmarker", lambda self: _NoHands())
+    tracker = HandTracker()
+    tracker.start()
+    try:
+        assert tracker._cap is good
+        assert (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")) in good.calls
+        assert not any(p == cv2.CAP_PROP_FOURCC for p, _ in dead.calls)
     finally:
         tracker.stop()
 

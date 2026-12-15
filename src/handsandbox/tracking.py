@@ -76,34 +76,18 @@ class HandTracker:
             return
         import cv2
 
-        backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
-        cap = cv2.VideoCapture(self.camera_index, backend)
-        if not cap.isOpened():
-            cap.release()
-            raise CameraUnavailable(f"cannot open camera {self.camera_index}")
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        # Latency: keep at most one frame queued, and ask for MJPG (cheaper
-        # USB transfer, often higher frame rates). Drivers may refuse either.
-        for prop, value in (
-            (cv2.CAP_PROP_BUFFERSIZE, 1),
-            (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
-        ):
-            try:
-                cap.set(prop, value)
-            except Exception:
-                pass
-
-        first = None
-        deadline = time.monotonic() + _FIRST_FRAME_TIMEOUT
-        while time.monotonic() < deadline:
-            ok, img = cap.read()
-            if ok and img is not None:
-                first = img
+        # Windows: Media Foundation first. Measured on a laptop webcam it gave
+        # 30 FPS with auto-exposure on, where DirectShow gave 14-20 FPS.
+        # DirectShow stays as the fallback (some drivers only work there).
+        backends = [cv2.CAP_MSMF, cv2.CAP_DSHOW] if os.name == "nt" else [cv2.CAP_ANY]
+        cap = first = None
+        for backend in backends:
+            cap, first = self._open_camera(cv2, backend)
+            if first is not None:
                 break
-            time.sleep(0.01)
+        if cap is None:
+            raise CameraUnavailable(f"cannot open camera {self.camera_index}")
         if first is None:
-            cap.release()
             raise CameraUnavailable(f"camera {self.camera_index} returned no frame")
 
         try:
@@ -119,6 +103,38 @@ class HandTracker:
             target=self._run, args=(first,), name="HandTracker", daemon=True
         )
         self._thread.start()
+
+    def _open_camera(self, cv2, backend):
+        """Open one backend. Returns (cap, first_frame); cap is None if it
+        would not open, first_frame is None (and cap released) if no frame came."""
+        cap = cv2.VideoCapture(self.camera_index, backend)
+        if not cap.isOpened():
+            cap.release()
+            return None, None
+        settings = [
+            (cv2.CAP_PROP_FRAME_WIDTH, self.width),
+            (cv2.CAP_PROP_FRAME_HEIGHT, self.height),
+            (cv2.CAP_PROP_FPS, 30),
+            (cv2.CAP_PROP_BUFFERSIZE, 1),  # latency: at most one queued frame
+        ]
+        if backend != getattr(cv2, "CAP_MSMF", None):
+            # DirectShow/others: MJPG is a cheaper USB transfer. Media
+            # Foundation picks its own format; forcing one there can slow it.
+            settings.append((cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")))
+        for prop, value in settings:
+            try:
+                cap.set(prop, value)  # drivers may refuse; that is fine
+            except Exception:
+                pass
+
+        deadline = time.monotonic() + _FIRST_FRAME_TIMEOUT
+        while time.monotonic() < deadline:
+            ok, img = cap.read()
+            if ok and img is not None:
+                return cap, img
+            time.sleep(0.01)
+        cap.release()
+        return cap, None
 
     def _make_landmarker(self):
         from mediapipe.tasks.python import BaseOptions, vision
