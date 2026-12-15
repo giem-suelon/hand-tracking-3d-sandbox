@@ -17,6 +17,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from handsandbox.tracking import HandTracker, save_session  # noqa: E402
 from handsandbox.types import CameraUnavailable, HandFrame  # noqa: E402
 
+RECORDINGS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "recordings")
+
 CONNECTIONS = [
     (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
     (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16),
@@ -77,8 +79,8 @@ def main() -> None:
         tracker.stop()
         cv2.destroyAllWindows()
     if recorded:
-        os.makedirs("recordings", exist_ok=True)
-        path = os.path.join("recordings", time.strftime("%Y%m%d-%H%M%S") + ".npz")
+        os.makedirs(RECORDINGS_DIR, exist_ok=True)
+        path = os.path.join(RECORDINGS_DIR, time.strftime("%Y%m%d-%H%M%S") + ".npz")
         save_session(path, recorded)
         print(f"saved {len(recorded)} frames to {path}")
 

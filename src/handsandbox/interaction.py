@@ -6,7 +6,14 @@ import math
 
 import numpy as np
 
-from handsandbox.config import GRAB_GESTURES, HOLD_FRAMES, REACH_XY, REACH_Z, THROW_GAIN
+from handsandbox.config import (
+    GRAB_GESTURES,
+    HOLD_FRAMES,
+    LOST_GRACE_FRAMES,
+    REACH_XY,
+    REACH_Z,
+    THROW_GAIN,
+)
 from handsandbox.types import Grab, HandState, ObjectInfo, Release
 
 __all__ = ["Grab", "GrabController", "HandState", "ObjectInfo", "Release", "select_target"]
@@ -40,25 +47,51 @@ class _HandSlot:
     def __init__(self) -> None:
         self.holding: int | None = None
         self.count = 0  # consecutive frames supporting a state change
+        self.missing = 0  # consecutive updates without this hand
+        # Fastest velocity seen during the current non-grab run while holding:
+        # the release is confirmed HOLD_FRAMES later, when the hand is slowing.
+        self.peak: np.ndarray | None = None
 
 
 class GrabController:
-    def __init__(self, hold_frames: int = HOLD_FRAMES) -> None:
+    def __init__(self, hold_frames: int = HOLD_FRAMES, lost_grace: int = LOST_GRACE_FRAMES) -> None:
         self.hold_frames = hold_frames
+        self.lost_grace = lost_grace
         self._slots: dict[str, _HandSlot] = {}
         self._highlight: dict[str, int | None] = {}
 
     def highlighted(self) -> dict[str, int | None]:
         return dict(self._highlight)
 
+    def holding(self) -> dict[str, int]:
+        """Hand name -> held object id."""
+        return {n: s.holding for n, s in self._slots.items() if s.holding is not None}
+
+    def hands(self) -> set[str]:
+        """Hands the controller still tracks, including ones inside the lost-hand grace period."""
+        return set(self._slots)
+
+    def release_all(self) -> list[Release]:
+        """Drop everything held (zero velocity) and forget all hands."""
+        events = [Release(n, s.holding, np.zeros(3)) for n, s in self._slots.items() if s.holding is not None]
+        self._slots.clear()
+        self._highlight = {}
+        return events
+
     def update(self, hands: dict[str, HandState], objects: list[ObjectInfo]) -> list[Grab | Release]:
         events: list[Grab | Release] = []
         live_ids = {o.id for o in objects}
 
-        # Hands that vanished: drop a held object without a throw.
+        # Hands that vanished: after `lost_grace` consecutive missing updates,
+        # drop a held object without a throw (a stale velocity must not fling it).
         for name in list(self._slots):
-            if name not in hands:
-                slot = self._slots.pop(name)
+            if name in hands:
+                continue
+            slot = self._slots[name]
+            slot.missing += 1
+            slot.count, slot.peak = 0, None
+            if slot.missing >= self.lost_grace:
+                del self._slots[name]
                 if slot.holding is not None:
                     events.append(Release(name, slot.holding, np.zeros(3)))
 
@@ -67,6 +100,7 @@ class GrabController:
 
         for name, hand in hands.items():
             slot = self._slots.setdefault(name, _HandSlot())
+            slot.missing = 0
             grabbing = hand.gesture in GRAB_GESTURES
 
             if slot.holding is not None:
@@ -74,14 +108,19 @@ class GrabController:
                 if slot.holding not in live_ids:  # object disappeared
                     events.append(Release(name, slot.holding, np.zeros(3)))
                     held.discard(slot.holding)
-                    slot.holding, slot.count = None, 0
+                    slot.holding, slot.count, slot.peak = None, 0, None
                     continue
-                slot.count = 0 if grabbing else slot.count + 1
+                if grabbing:
+                    slot.count, slot.peak = 0, None
+                    continue
+                slot.count += 1
+                vel = np.asarray(hand.velocity, dtype=float)
+                if slot.peak is None or np.linalg.norm(vel) > np.linalg.norm(slot.peak):
+                    slot.peak = vel.copy()
                 if slot.count >= self.hold_frames:
-                    vel = np.asarray(hand.velocity, dtype=float) * THROW_GAIN
-                    events.append(Release(name, slot.holding, vel))
+                    events.append(Release(name, slot.holding, slot.peak * THROW_GAIN))
                     held.discard(slot.holding)
-                    slot.holding, slot.count = None, 0
+                    slot.holding, slot.count, slot.peak = None, 0, None
                 continue
 
             target = select_target(hand.palm_pos, objects, held)

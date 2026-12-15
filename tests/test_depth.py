@@ -40,7 +40,6 @@ def test_size_to_depth_endpoints():
 def test_size_to_depth_clamps():
     assert size_to_depth(1000.0, CAL) == pytest.approx(-0.3)
     assert size_to_depth(10.0, CAL) == pytest.approx(0.3)
-    pass
 
 
 def test_size_to_depth_monotonic():

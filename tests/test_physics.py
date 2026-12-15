@@ -1,6 +1,6 @@
 import numpy as np
 
-from handsandbox.physics import PhysicsWorld, default_scene
+from handsandbox.physics import GRIP_OFFSET_FRACTION, PhysicsWorld, default_scene
 
 
 def run(world, seconds, dt=1 / 60):
@@ -20,17 +20,49 @@ def test_held_object_follows_palm():
     w = PhysicsWorld()
     oid = w.add_box((0.05, 0.05, 0.05), (0, 0.05, 0))
     run(w, 0.5)
-    w.set_palm("Right", np.array([0.0, 0.2, 0.0]))
+    r = w.objects()[0].radius
+    w.set_palm("Right", np.array([0.0, 0.3, 0.0]))
     w.hold("Right", oid)
     for i in range(30):
-        w.set_palm("Right", np.array([0.01 * i, 0.2, 0.0]))
+        w.set_palm("Right", np.array([0.01 * i, 0.3, 0.0]))
         w.step(1 / 60)
-    p0 = np.array([0.01 * 29, 0.2, 0.0])
+    p0 = np.array([0.01 * 29, 0.3, 0.0])
     pos, _ = w.pose(oid)
-    off = pos - p0
-    # offset stays that of the grab moment (object was ~0.15 below the palm)
-    assert abs(off[0]) < 0.02
-    assert abs(off[1] + 0.15) < 0.02
+    # held at the palm: the grab-time offset (~0.25 below) has eased to the grip offset
+    np.testing.assert_allclose(pos - p0, [0.0, -GRIP_OFFSET_FRACTION * r, 0.0], atol=1e-6)
+
+
+def test_hold_snaps_to_grip_offset_within_150ms():
+    w = PhysicsWorld()
+    oid = w.add_sphere(0.04, (0.1, 0.04, 0.05))
+    run(w, 0.3)
+    palm = np.array([0.0, 0.3, 0.0])
+    w.set_palm("Right", palm)
+    w.hold("Right", oid)
+    grip = np.array([0.0, -GRIP_OFFSET_FRACTION * 0.04, 0.0])
+    start = np.linalg.norm(w.pose(oid)[0] - palm - grip)
+    assert start > 0.2
+    dists = []
+    for _ in range(9):  # 0.15 s at 60 Hz
+        w.step(1 / 60)
+        dists.append(np.linalg.norm(w.pose(oid)[0] - palm - grip))
+    assert all(b <= a + 1e-9 for a, b in zip(dists, dists[1:]))  # shrinks monotonically
+    assert dists[0] < start
+    assert dists[-1] < 1e-6
+
+
+def test_held_object_never_sinks_into_table():
+    w = PhysicsWorld()
+    oid = w.add_sphere(0.04, (0.0, 0.3, 0.0))
+    w.set_palm("Right", np.array([0.0, 0.35, 0.0]))
+    w.hold("Right", oid)  # grabbed from above: object below the palm
+    lowest = np.inf
+    for i in range(40):
+        y = max(0.35 - 0.02 * i, 0.02)  # lower the palm down to HAND_Y min
+        w.set_palm("Right", np.array([0.0, y, 0.0]))
+        w.step(1 / 60)
+        lowest = min(lowest, w.pose(oid)[0][1])
+    assert lowest >= 0.04 - 1e-9
 
 
 def test_release_sets_velocity():
@@ -45,7 +77,10 @@ def test_release_sets_velocity():
     p1, _ = w.pose(oid)
     w.step(1 / 60)
     p2, _ = w.pose(oid)
-    assert p1[0] - p0[0] > 0.01
+    assert p1[0] - p0[0] > 0.005
+    # moves at the release velocity (1 m/s): the palm it overlapped does not
+    # shove it (the releasing palm stays out of the world until they separate)
+    assert abs((p2[0] - p1[0]) - 1.0 / 60) < 0.002
     # gravity resumes: vertical velocity decreases
     assert (p2[1] - p1[1]) < (p1[1] - p0[1])
 
@@ -124,7 +159,8 @@ def test_held_object_respawn_is_released():
     oid = w.add_sphere(0.05, (0, 0.3, 0))
     w.set_palm("Right", np.array([0.0, 0.3, 0.0]))
     w.hold("Right", oid)
-    w.set_palm("Right", np.array([0.0, -2.0, 0.0]))
+    # off the table (the held-object floor clamp only applies over the table)
+    w.set_palm("Right", np.array([1.0, -2.0, 0.0]))
     w.step(1 / 60)  # follows palm below -1, then respawns
     w.step(1 / 60)
     assert oid not in w._held
@@ -156,3 +192,16 @@ def test_shape_info_covers_default_scene():
     w = PhysicsWorld()
     kinds = [w.shape_info(i)[0] for i in default_scene(w)]
     assert kinds == ["box"] * 4 + ["sphere"] * 4 + ["cylinder"] * 2
+
+
+def test_releasing_palm_collides_again_once_separated():
+    w = PhysicsWorld()
+    oid = w.add_sphere(0.04, (0.0, 0.3, 0.0))
+    w.set_palm("Right", np.array([0.0, 0.3, 0.0]))
+    w.hold("Right", oid)
+    run(w, 0.2)
+    w.release(oid, np.array([3.0, 0.0, 0.0]))
+    assert "Right" in w._ghost
+    run(w, 0.3)
+    assert w._ghost == {}
+    w.remove_palm("Right")  # must not fail on a palm that is back in the world

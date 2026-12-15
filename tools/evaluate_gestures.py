@@ -39,9 +39,21 @@ def evaluate(data_dir: str, out_dir: str, seed: int = 0) -> dict:
     md = ["# Gesture classifier evaluation", ""]
     if "loso" in res:
         lo = res["loso"]
+
+        def per(block: dict) -> str:
+            return ", ".join(f"{sid} {acc:.3f}" for sid, acc in block["per_session"].items())
+
         md += [f"**Headline: leave-one-session-out accuracy over {lo['n_sessions']} sessions** - "
                f"MLP (live model) {lo['model']['mean']:.3f} +/- {lo['model']['std']:.3f}; "
-               f"RF-200 {lo['rf']['mean']:.3f} +/- {lo['rf']['std']:.3f}.", ""]
+               f"RF-200 {lo['rf']['mean']:.3f} +/- {lo['rf']['std']:.3f}; "
+               f"rule baseline {res['rules_all']['accuracy']:.3f} over all {res['n_sessions']} sessions "
+               f"({res['rules_all']['n']} samples; the rules are not trained, so every session is test data).", "",
+               f"Per held-out session: MLP: {per(lo['model'])}. RF-200: {per(lo['rf'])}.", ""]
+    else:
+        md += [f"Rule baseline over all {res['n_sessions']} sessions: {res['rules_all']['accuracy']:.3f} "
+               f"({res['rules_all']['n']} samples).", ""]
+    md += ["The MLP's early-stopping validation split (10% of its training data) is random and "
+           "not grouped by session; it only affects when training stops, never the reported test scores.", ""]
     md += [f"The tables below come from the held-out session(s) {', '.join(res['test_sessions'])} "
            f"({res['n_test']} test samples, {res['n_train']} train). The deployed model "
            "(`models/gestures.joblib`, MLP) is refit on all sessions, so it is not the model measured here. "

@@ -15,7 +15,7 @@ Bullet physics · scikit-learn gesture classifier trained on my own recordings.
 Webcam (OpenCV, own thread, mirrored)
   → MediaPipe Hand Landmarker      21 joints per hand, image + 3D "world" coords
   → Depth from hand size           apparent palm size → distance (calibrated)
-  → One Euro smoothing             removes jitter without adding lag
+  → One Euro smoothing             removes jitter with little added lag
   → Hand state                     scene position, 3D finger pose, velocity
   → Gesture classifier             open / grab / pinch / point (my trained MLP)
   → Interaction                    reach highlight, grab with hysteresis, throw
@@ -29,7 +29,7 @@ app estimates distance from how big your hand looks:
 
 1. **Finger pose** comes from MediaPipe's 3D world landmarks, which are reliable.
 2. **Hand distance** comes from apparent palm size, which is roughly
-   proportional to 1/distance. A 4-second calibration (hand near, then far)
+   proportional to 1/distance. A quick, about 7-second calibration (hand near, then far)
    maps that size onto the table's depth.
 3. **Smoothing** is stronger on depth, the noisiest axis.
 4. **The design hides the remaining error:**
@@ -62,7 +62,12 @@ py -3.11 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements-lock.txt
 .venv\Scripts\python -m pip install -e .
 .venv\Scripts\python tools\download_model.py
+.venv\Scripts\python tools\install_hooks.py
 ```
+
+The last line installs the git hooks that scan for secrets before every commit
+(the staged content) and every push (the lines the pushed commits add). The
+protection only works after you run it.
 
 ## Run
 
@@ -85,11 +90,13 @@ Options:
 - `--camera N` picks another webcam.
 - `--recalibrate` runs the calibration again.
 - `--replay FILE.npz` plays a recorded session instead of the camera.
+- `--rules` uses the rule-based gesture classifier instead of a trained model.
+- `--default-calibration` ignores `calibration.json` and uses a default calibration.
 
 ## Train your own gestures
 
 ```powershell
-.venv\Scripts\python tools\record_gestures.py    # 1-4 pick label, Space start/stop, Q quit
+.venv\Scripts\python tools\record_gestures.py    # [--camera N]; 1-4 pick label, Space start/stop, Q quit
 .venv\Scripts\python tools\train_gestures.py
 .venv\Scripts\python tools\evaluate_gestures.py  # writes reports\gestures.md + confusion.png
 ```
@@ -112,13 +119,15 @@ create a synthetic recording for the smoke test.
 | Measure | Result |
 |---|---|
 | Synthetic replay | about 57 FPS render, 1 ms per gesture prediction |
+| Latency (replay) | about 25 ms from a frame being published to it being on screen (HUD and `--smoke` show `latency_ms`) |
+| Latency (live webcam) | _shown live in the HUD: capture timestamp to screen; fill in_ |
 | Live webcam on my laptop | _run `tools\spike_fps.py` and fill in_ |
 
 ## Privacy
 
 No webcam images or video are ever saved; recordings are landmark numbers only.
-No API keys are needed. A git hook blocks any commit that looks like it
-contains a secret.
+No API keys are needed. Git hooks (installed by `tools\install_hooks.py`) block any
+commit or push that looks like it contains a secret.
 
 ## License
 

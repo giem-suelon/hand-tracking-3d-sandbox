@@ -86,18 +86,23 @@ def _evaluate(lms, y, hands, groups, X, seed: int) -> dict:
         results[key] = _summary(y_test, m.predict(X[test_idx]))
         results[key]["latency_ms"] = _latency_ms(
             lambda i: m.predict_proba(extract_features(lms[i], hands[i])[None]), list(test_idx))
-    rule_pred = np.array([rule_gesture(l) for l in lms[test_idx]])
+    rule_all = np.array([rule_gesture(l) for l in lms])
+    rule_pred = rule_all[test_idx]
     results["rules"] = _summary(y_test, rule_pred)
     results["rules"]["latency_ms"] = _latency_ms(lambda i: rule_gesture(lms[i]), list(test_idx))
+    # The rules are not trained, so every session is fair test data for them.
+    results["rules_all"] = {"accuracy": float(accuracy_score(y, rule_all)), "n": int(len(y))}
     n_sessions = len(set(groups.tolist()))
+    results["n_sessions"] = n_sessions
     if n_sessions >= 3:
         results["loso"] = {"n_sessions": n_sessions}
         for key, kind in (("model", "mlp"), ("rf", "rf")):
-            accs = []
+            per: dict[str, float] = {}
             for tr, te in LeaveOneGroupOut().split(X, y, groups):
                 m = _make_model(seed, kind).fit(X[tr], y[tr])
-                accs.append(float(accuracy_score(y[te], m.predict(X[te]))))
-            results["loso"][key] = {"mean": float(np.mean(accs)), "std": float(np.std(accs)), "per_session": accs}
+                per[str(groups[te][0])] = float(accuracy_score(y[te], m.predict(X[te])))
+            accs = list(per.values())
+            results["loso"][key] = {"mean": float(np.mean(accs)), "std": float(np.std(accs)), "per_session": per}
     return results
 
 
@@ -135,7 +140,10 @@ def main() -> None:
     ap.add_argument("--model", choices=("mlp", "rf"), default="mlp")
     a = ap.parse_args()
     res = train(a.data, a.out, a.seed, a.model)
-    print(f"MLP accuracy: {res['model']['accuracy']:.3f}   RF {res['rf']['accuracy']:.3f}   rule accuracy: {res['rules']['accuracy']:.3f}")
+    key, name = {"mlp": ("model", "MLP"), "rf": ("rf", "random forest (RF-200)")}[a.model]
+    print(f"Saved model: {name}, held-out accuracy {res[key]['accuracy']:.3f}")
+    print(f"Comparison on the same held-out session(s): MLP {res['model']['accuracy']:.3f}   "
+          f"RF-200 {res['rf']['accuracy']:.3f}   rules {res['rules']['accuracy']:.3f}")
     if "loso" in res:
         print(f"LOSO accuracy MLP {res['loso']['model']['mean']:.3f} +/- {res['loso']['model']['std']:.3f}, "
               f"RF {res['loso']['rf']['mean']:.3f} +/- {res['loso']['rf']['std']:.3f}")

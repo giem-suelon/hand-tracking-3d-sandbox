@@ -123,12 +123,14 @@ def test_other_start_failure_is_friendly(monkeypatch, capsys, tmp_path):
 class _StubView:
     def __init__(self, world):
         self.messages = []
+        self.drawn = []
+        self.hud = None
 
     def sync_objects(self, world):
         pass
 
     def draw_hands(self, hands):
-        pass
+        self.drawn.append(dict(hands))
 
     def draw_shadows(self, hands, world):
         pass
@@ -139,8 +141,8 @@ class _StubView:
     def show_message(self, text):
         self.messages.append(text)
 
-    def set_hud(self, *a):
-        pass
+    def set_hud(self, *a, **k):
+        self.hud = (a, k)
 
 
 class _ListSource:
@@ -153,6 +155,23 @@ class _ListSource:
         return self.frames[self.i % len(self.frames)]
 
 
+class _IdSource:
+    """Publishes a new result (frame_id + 1) on every call to push()."""
+
+    fps = 30.0
+    time_offset = 0.0
+    stalled = False
+
+    def __init__(self):
+        self.frames, self.frame_id = [], 0
+
+    def push(self, frames):
+        self.frames, self.frame_id = frames, self.frame_id + 1
+
+    def latest(self):
+        return list(self.frames)
+
+
 @pytest.fixture
 def sandbox(monkeypatch):
     import types
@@ -160,7 +179,7 @@ def sandbox(monkeypatch):
     from handsandbox.gestures.classifier import RuleClassifier
 
     monkeypatch.setitem(sys.modules, "handsandbox.scene", types.SimpleNamespace(SceneView=_StubView))
-    monkeypatch.setattr(app, "load_predictor", RuleClassifier)  # independent of any trained model
+    monkeypatch.setattr(app, "load_predictor", lambda *a, **k: RuleClassifier())  # independent of any trained model
     src = _ListSource(synth_session())
     sb = app.Sandbox(src, app.Calibration(*app.DEFAULT_CALIBRATION), can_calibrate=True)
     return sb, src
@@ -218,16 +237,155 @@ def test_calibration_save_failure_keeps_calibration(sandbox, monkeypatch):
     assert any(m and "Could not save calibration" in m for m in sb.view.messages)
 
 
+def test_lost_hand_keeps_object_and_palm_during_grace(sandbox):
+    from handsandbox.config import LOST_GRACE_FRAMES
+
+    sb, src = sandbox
+    _play(sb, src, 90)  # holding the cube
+    assert sb.grabs == 1 and sb.grab.holding().get("Left") is not None
+    ids = _IdSource()
+    sb.source = ids
+    for k in range(1, LOST_GRACE_FRAMES):
+        ids.push([])
+        sb.tick(1 / 30)
+        sb.tick(1 / 30)  # same frame_id again: not a new update
+        assert sb.releases == 0, k
+        assert "Left" in sb.world._palms and sb.world._held
+    ids.push([])
+    sb.tick(1 / 30)
+    assert sb.releases == 1
+    assert sb.world._palms == {} and sb.world._held == {}
+
+
+def test_rules_flag_forces_rule_classifier(monkeypatch):
+    import types
+
+    from handsandbox.gestures.classifier import RuleClassifier
+
+    monkeypatch.setitem(sys.modules, "handsandbox.scene", types.SimpleNamespace(SceneView=_StubView))
+
+    def must_not_load(*a, **k):
+        raise AssertionError("trained model must not be loaded with --rules")
+
+    monkeypatch.setattr(app, "load_predictor", must_not_load)
+    sb = app.Sandbox(_IdSource(), app.Calibration(*app.DEFAULT_CALIBRATION), can_calibrate=False, use_rules=True)
+    assert isinstance(sb.predictor, RuleClassifier) and sb.predictor_name == "rules"
+
+
+def test_choose_calibration_flags(monkeypatch, tmp_path, capsys):
+    from handsandbox.depth import save_calibration
+
+    decoy = tmp_path / "calibration.json"
+    save_calibration(str(decoy), app.Calibration(3000.0, 1500.0))
+    monkeypatch.setattr(config, "CALIBRATION_PATH", str(decoy))
+    got = app.choose_calibration(app.parse_args(["--replay", "x.npz"]))
+    assert (got.near_size, got.far_size) == (3000.0, 1500.0)
+    got = app.choose_calibration(app.parse_args(["--replay", "x.npz", "--default-calibration"]))
+    assert (got.near_size, got.far_size) == app.DEFAULT_CALIBRATION
+    assert app.choose_calibration(app.parse_args(["--recalibrate"])) is None
+    capsys.readouterr()
+    got = app.choose_calibration(app.parse_args(["--replay", "x.npz", "--recalibrate"]))
+    assert got is not None
+    out = capsys.readouterr().out.strip()
+    assert len(out.splitlines()) == 1 and "--recalibrate" in out and "ignored" in out
+
+
+def test_latency_measured_camera_to_screen(sandbox):
+    import time
+
+    sb, _ = sandbox
+    ids = _IdSource()
+    sb.source = ids
+    f = make_frame(time.perf_counter() - 0.040, "Right", (0.0, 0.3, 0.0), 0.0)
+    ids.push([f])
+    sb.tick(1 / 30)
+    sb.frame_presented()
+    assert 40.0 <= sb.latency_ms < 1000.0
+    sb.tick(1 / 30)  # same frame: no new sample
+    before = sb.latency_ms
+    sb.frame_presented()
+    assert sb.latency_ms == before
+    sb._hud_timer = 0.0
+    sb.tick(1 / 30)
+    assert sb.view.hud[1].get("latency_ms") == pytest.approx(sb.latency_ms)
+
+
+def test_stalled_camera_shows_message(sandbox):
+    sb, _ = sandbox
+    ids = _IdSource()
+    sb.source = ids
+    ids.stalled = True
+    sb.tick(1 / 30)
+    assert sb.view.messages[-1] and "camera stopped delivering frames" in sb.view.messages[-1].lower()
+    ids.stalled = False
+    sb.tick(1 / 30)
+    assert not sb.view.messages[-1]
+
+
+def test_calibration_draws_tracked_hands(sandbox):
+    sb, src = sandbox
+    sb.start_calibration()
+    sb.tick(1 / 30)
+    assert sb.calib_screen is not None
+    assert set(sb.view.drawn[-1]) == {"Left", "Right"}
+
+
 # ---- windowed smoke runs (subprocess) -----------------------------------
 @pytest.fixture(scope="module")
 def replay_file(tmp_path_factory):
     return write_demo(str(tmp_path_factory.mktemp("replay") / "demo.npz"))
 
 
+def _decoys(tmp_path):
+    """A calibration and a gesture model that would make grabbing impossible."""
+    import joblib
+    import numpy as np
+    from sklearn.dummy import DummyClassifier
+
+    from handsandbox.depth import save_calibration
+    from handsandbox.gestures.features import N_FEATURES
+
+    cal = tmp_path / "calibration.json"
+    save_calibration(str(cal), app.Calibration(3000.0, 1500.0))  # every hand far back
+    model = tmp_path / "gestures.joblib"
+    joblib.dump(DummyClassifier(strategy="constant", constant="open").fit(
+        np.zeros((4, N_FEATURES)), ["open"] * 4), model)  # never grabs
+    return str(cal), str(model)
+
+
+def test_decoys_would_be_used_without_flags(tmp_path, monkeypatch):
+    from handsandbox.gestures.classifier import TrainedClassifier, load_predictor
+
+    cal, model = _decoys(tmp_path)
+    assert isinstance(load_predictor(model), TrainedClassifier)
+    monkeypatch.setattr(config, "CALIBRATION_PATH", cal)
+    assert app.choose_calibration(app.parse_args(["--replay", "x.npz"])).near_size == 3000.0
+
+
+def test_check_all_smoke_is_independent_of_local_files():
+    from pathlib import Path
+
+    from tools.check_all import smoke_cmd
+
+    cmd = smoke_cmd(Path("recordings/x.npz"))
+    assert "--rules" in cmd and "--default-calibration" in cmd and "--smoke" in cmd
+
+
 @pytest.mark.slow
-def test_replay_smoke_exits_0(replay_file):
+def test_replay_smoke_exits_0(replay_file, tmp_path):
+    # Decoy local files must not matter: the smoke run passes --rules and
+    # --default-calibration, exactly as tools/check_all.py does.
+    cal, model = _decoys(tmp_path)
+    script = (
+        "import sys\n"
+        "from handsandbox import config\n"
+        f"config.CALIBRATION_PATH = {cal!r}\n"
+        f"config.GESTURE_MODEL_PATH = {model!r}\n"
+        "from handsandbox.app import main\n"
+        f"sys.exit(main(['--replay', {replay_file!r}, '--smoke', '8', '--rules', '--default-calibration']))\n"
+    )
     r = subprocess.run(
-        [sys.executable, "-m", "handsandbox", "--replay", replay_file, "--smoke", "8"],
+        [sys.executable, "-c", script],
         cwd=ROOT,
         env=_env(),
         capture_output=True,
@@ -236,7 +394,8 @@ def test_replay_smoke_exits_0(replay_file):
     )
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
     line = next(ln for ln in r.stdout.splitlines() if ln.startswith("smoke:"))
-    print(line)  # FPS is reported, not asserted (machine dependent)
+    print(line)  # FPS and latency are reported, not asserted (machine dependent)
+    assert re.search(r"latency_ms=\d+(\.\d+)?", line), line
     m = re.search(r"grabs (\d+), releases (\d+)\) -> exit 0", line)
     assert m, line
     assert int(m.group(1)) >= 1 and int(m.group(2)) >= 1, line

@@ -3,13 +3,16 @@
 from pathlib import Path
 
 HOOKS = {
+    # scans the staged content
     "pre-commit": "python tools/check_secrets.py\n",
-    "pre-push": "python tools/check_secrets.py --all\n",
+    # git passes "<local ref> <local sha> <remote ref> <remote sha>" lines on
+    # stdin: scan the lines the pushed commits add (including ones a later
+    # commit removed again), then the whole current tree
+    "pre-push": "python tools/check_secrets.py --pre-push || exit 1\npython tools/check_secrets.py --all\n",
 }
 
 
-def main() -> None:
-    hooks_dir = Path(".git/hooks")
+def main(hooks_dir: Path = Path(".git/hooks")) -> None:
     hooks_dir.mkdir(parents=True, exist_ok=True)
     for name, cmd in HOOKS.items():
         path = hooks_dir / name

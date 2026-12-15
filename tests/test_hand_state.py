@@ -1,7 +1,7 @@
 import numpy as np
 
 from handsandbox.config import HAND_Y, JUMP_RESET, TABLE_X
-from handsandbox.depth import Calibration
+from handsandbox.depth import Calibration, palm_size
 from handsandbox.hand_state import HandState, HandStateBuilder, VelocityEstimator
 from handsandbox.types import HandFrame
 
@@ -93,18 +93,43 @@ def test_state_shapes_and_types():
     assert s.world_landmarks.shape == (21, 3)
 
 
+def _scaled(frame, factor, t):
+    """Same palm centre, palm size scaled by ``factor`` (so only depth changes)."""
+    lm = frame.image_landmarks.copy()
+    c = lm[list(PALM), :2].mean(axis=0)
+    lm[:, :2] = c + (lm[:, :2] - c) * factor
+    return HandFrame(t, frame.handedness, lm, frame.world_landmarks, frame.image_size)
+
+
 def test_jump_uses_xy_only():
+    base = make_frame(0.5, 0.5, t=0.0)
+    k = 1.0 / palm_size(base)
+    f0 = _scaled(base, 110.0 * k, 0.0)  # far: z near +0.3
+    f1 = _scaled(base, 290.0 * k, 1 / 30)  # near: z near -0.3
+    z0 = HandStateBuilder(CAL).update([f0])["Right"].palm_pos
+    raw = HandStateBuilder(CAL).update([f1])["Right"].palm_pos
+    assert np.allclose(z0[:2], raw[:2])  # same xy
+    assert abs(raw[2] - z0[2]) > JUMP_RESET  # z-only change larger than JUMP_RESET
     b = HandStateBuilder(CAL)
-    f0 = make_frame(0.5, 0.5, t=0.0)
     b.update([f0])
-    # same xy, much larger apparent size -> big z change, no reset
-    lm = f0.image_landmarks.copy()
-    c = lm[:, :2].mean(axis=0)
-    lm[:, :2] = c + (lm[:, :2] - c) * 2.5
-    f1 = HandFrame(1 / 30, "Right", lm, f0.world_landmarks, f0.image_size)
-    raw = HandStateBuilder(CAL).update([f1])["Right"]
     s = b.update([f1])["Right"]
-    assert not np.isclose(s.palm_pos[2], raw.palm_pos[2])  # smoothed, not reset
+    assert not np.isclose(s.palm_pos[2], raw[2])  # smoothed, not reset
+
+
+def test_fast_motion_does_not_reset_and_velocity_is_right():
+    # 3 m/s in scene x at 30 Hz: raw steps 0.1 per frame (< JUMP_RESET), but
+    # the One Euro lag makes raw-vs-filtered exceed JUMP_RESET.
+    span = TABLE_X[1] - TABLE_X[0]
+    b = HandStateBuilder(CAL)
+    s = None
+    for i in range(12):
+        t = i / 30
+        s = b.update([make_frame((3.0 * t) / span, 0.5, t=t)])["Right"]
+        raw = HandStateBuilder(CAL).update([make_frame((3.0 * t) / span, 0.5, t=t)])["Right"]
+        if i > 0:
+            # a reset would make the output equal the raw (unfiltered) position
+            assert not np.isclose(s.palm_pos[0], raw.palm_pos[0]), i
+    assert abs(s.velocity[0] - 3.0) < 0.3, s.velocity
 
 
 def test_joint_mapping(monkeypatch):
@@ -148,3 +173,34 @@ def test_non_finite_first_frame_skipped():
     assert b.update([HandFrame(0.0, "Right", bad, f.world_landmarks, f.image_size)]) == {}
     assert b.update([HandFrame(0.0, "Right", f.image_landmarks, badw, f.image_size)]) == {}
     assert "Right" in b.update([f])
+
+
+def test_flipped_label_keeps_track():
+    b = HandStateBuilder(CAL)
+    for i in range(5):
+        out = b.update([make_frame(0.4 + 0.002 * i, 0.5, t=i / 30, hand="Right")])
+    before = out["Right"]
+    out = b.update([make_frame(0.41, 0.5, t=5 / 30, hand="Left")])
+    assert set(out) == {"Right"}
+    s = out["Right"]
+    assert s.handedness == "Right"
+    # same track: still filtered (not a fresh, unfiltered track)
+    fresh = HandStateBuilder(CAL).update([make_frame(0.41, 0.5, t=5 / 30)])["Right"]
+    assert not np.allclose(s.palm_pos, fresh.palm_pos)
+    assert np.linalg.norm(s.palm_pos - before.palm_pos) < 0.05
+
+
+def test_two_hands_swapped_labels_keep_tracks():
+    b = HandStateBuilder(CAL)
+    for i in range(5):
+        out = b.update([
+            make_frame(0.3, 0.5, t=i / 30, hand="Left"),
+            make_frame(0.7, 0.5, t=i / 30, hand="Right"),
+        ])
+    out = b.update([
+        make_frame(0.3, 0.5, t=5 / 30, hand="Right"),
+        make_frame(0.7, 0.5, t=5 / 30, hand="Left"),
+    ])
+    assert set(out) == {"Left", "Right"}
+    assert out["Left"].palm_pos[0] < out["Right"].palm_pos[0]
+    assert out["Left"].handedness == "Left" and out["Right"].handedness == "Right"

@@ -260,9 +260,10 @@ class SceneView:
         self._set_text(self.message, text or "")
         self.message.enabled = bool(text)
 
-    def set_hud(self, fps: float, detection_fps: float, predictor: str) -> None:
+    def set_hud(self, fps: float, detection_fps: float, predictor: str, latency_ms: float = 0.0) -> None:
+        latency = f"{latency_ms:5.0f} ms" if latency_ms > 0 else "    -"
         self._set_text(
             self.hud,
-            f"FPS {fps:5.1f}\nDetection {detection_fps:5.1f}\nGestures: {predictor}\n"
-            "R reset  C calibrate  Esc quit",
+            f"FPS {fps:5.1f}\nDetection {detection_fps:5.1f}\nLatency {latency}\n"
+            f"Gestures: {predictor}\nR reset  C calibrate  Esc quit",
         )

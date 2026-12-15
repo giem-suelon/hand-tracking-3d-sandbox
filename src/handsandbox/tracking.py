@@ -1,6 +1,11 @@
 """Hand tracking: webcam thread + MediaPipe HandLandmarker, plus session replay.
 
 No engine (ursina/panda3d) imports here. Camera images are never written to disk.
+
+Clock: HandTracker stamps each HandFrame with ``time.perf_counter()`` at
+capture. ReplaySource keeps the recorded stamps and exposes ``time_offset`` so
+``timestamp + time_offset`` is the ``perf_counter()`` time the frame was
+published. The app measures camera-to-screen latency on the same clock.
 """
 
 from __future__ import annotations
@@ -45,6 +50,9 @@ class HandTracker:
         self.height = height
         self.fps = 0.0
         self.error: Exception | None = None
+        self.frame_id = 0  # +1 per published result (also when no hands are seen)
+        self.time_offset = 0.0  # timestamps are already on perf_counter
+        self._fail_since: float | None = None
         self._frame: np.ndarray | None = None
         self._lock = threading.Lock()
         self._latest: list[HandFrame] = []
@@ -56,6 +64,12 @@ class HandTracker:
     @property
     def alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def stalled(self) -> bool:
+        """True while the camera has failed to deliver frames for over 0.5 s."""
+        since = self._fail_since
+        return since is not None and time.monotonic() - since > _READ_FAIL_CLEAR
 
     def start(self) -> None:
         if self.alive:
@@ -69,6 +83,16 @@ class HandTracker:
             raise CameraUnavailable(f"cannot open camera {self.camera_index}")
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        # Latency: keep at most one frame queued, and ask for MJPG (cheaper
+        # USB transfer, often higher frame rates). Drivers may refuse either.
+        for prop, value in (
+            (cv2.CAP_PROP_BUFFERSIZE, 1),
+            (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
+        ):
+            try:
+                cap.set(prop, value)
+            except Exception:
+                pass
 
         first = None
         deadline = time.monotonic() + _FIRST_FRAME_TIMEOUT
@@ -89,6 +113,7 @@ class HandTracker:
             raise
         self._cap = cap
         self.error = None
+        self._fail_since = None
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, args=(first,), name="HandTracker", daemon=True
@@ -110,6 +135,7 @@ class HandTracker:
             self._latest = hands
             if frame is not None:
                 self._frame = frame
+            self.frame_id += 1
 
     def _run(self, first) -> None:
         try:
@@ -118,6 +144,7 @@ class HandTracker:
             self.error = e
         finally:
             self.fps = 0.0
+            self._fail_since = None
             self._publish([])
 
     def _loop(self, first) -> None:
@@ -128,26 +155,27 @@ class HandTracker:
         ema = 0.0
         last_t = None
         img = first
-        fail_since = None
         while not self._stop.is_set():
             if img is None:
                 ok, img = self._cap.read()
                 if not ok or img is None:
                     img = None
                     now = time.monotonic()
-                    if fail_since is None:
-                        fail_since = now
-                    elif now - fail_since > _READ_FAIL_CLEAR:
+                    if self._fail_since is None:
+                        self._fail_since = now
+                    elif now - self._fail_since > _READ_FAIL_CLEAR:
                         self._publish([])
                         self.fps = 0.0
                     time.sleep(0.005)
                     continue
-            fail_since = None
+            self._fail_since = None
             frame = cv2.flip(img, 1)  # selfie view
             img = None
             h, w = frame.shape[:2]
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            now = time.monotonic()
+            # Stamped after the read returns: the capture-to-screen latency
+            # the app reports excludes time spent inside the driver.
+            now = time.perf_counter()
             ms = max(int(now * 1000), last_ms + 1)
             last_ms = ms
             result = self._landmarker.detect_for_video(
@@ -274,6 +302,8 @@ class ReplaySource:
         n = len(self._t)
         span = float(self._t[-1] - self._t[0]) if n > 1 else 0.0
         self.fps = (n - 1) / span if span > 0 else 30.0
+        self.frame_id = 0  # +1 per published frame
+        self.time_offset = 0.0  # recorded t + time_offset = perf_counter() at publish
         self._lock = threading.Lock()
         self._latest: list[HandFrame] = []
         self._stop = threading.Event()
@@ -291,16 +321,18 @@ class ReplaySource:
         if n == 0:
             return
         while not self._stop.is_set():
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             base = self._t[0]
             for i in range(n):
-                wait = (self._t[i] - base) - (time.monotonic() - t0)
+                wait = (self._t[i] - base) - (time.perf_counter() - t0)
                 if wait > 0 and self._stop.wait(wait):
                     return
                 if self._stop.is_set():
                     return
                 with self._lock:
                     self._latest = self._frames[i]
+                    self.time_offset = time.perf_counter() - float(self._t[i])
+                    self.frame_id += 1
             if not self.loop:
                 return
 

@@ -45,22 +45,32 @@ class VelocityEstimator:
 
 
 class _HandTrack:
-    def __init__(self) -> None:
+    def __init__(self, label: str) -> None:
+        self.label = label
         self.xy = OneEuroFilter(min_cutoff=1.0, beta=0.5)
         self.z = OneEuroFilter(min_cutoff=0.5, beta=0.2)
         self.joints = OneEuroFilter(min_cutoff=1.5, beta=0.3)
         self.vel = VelocityEstimator()
-        self.last_pos: np.ndarray | None = None
+        # Last RAW (unfiltered) palm xy. Jumps and track matching compare raw
+        # with raw: the One Euro lag grows with speed, so raw-vs-filtered
+        # would fake a jump during a fast throw.
+        self.last_raw_xy: np.ndarray | None = None
 
-    def reset(self) -> None:
-        self.xy.reset()
-        self.z.reset()
-        self.joints.reset()
-        self.vel.reset()
-        self.last_pos = None
+
+_OTHER = {"Left": "Right", "Right": "Left"}
 
 
 class HandStateBuilder:
+    """Smoothed per-hand tracks.
+
+    Detections are matched to the existing tracks by nearest previous raw palm
+    xy (within JUMP_RESET, xy only: depth from 1/size is too noisy). A matched
+    detection keeps the TRACK's label, so a one-frame handedness flip from
+    MediaPipe does not swap or restart hands. An unmatched detection starts a
+    fresh track under its own label, or the other label if that is taken;
+    with both labels taken it is dropped. Tracks with no detection are deleted.
+    """
+
     def __init__(self, calibration: Calibration):
         self.calibration = calibration
         self._tracks: dict[str, _HandTrack] = {}
@@ -74,8 +84,41 @@ class HandStateBuilder:
         z = size_to_depth(palm_size(frame), self.calibration)
         return np.array([x, y, z])
 
+    def _assign(self, dets: list[tuple[HandFrame, np.ndarray]]) -> list[tuple[str, HandFrame, np.ndarray, bool]]:
+        """Return (label, frame, raw, matched) per kept detection."""
+        pairs = []
+        for i, (_, raw) in enumerate(dets):
+            for label, tr in self._tracks.items():
+                if tr.last_raw_xy is None:
+                    continue
+                d = float(np.linalg.norm(raw[:2] - tr.last_raw_xy))
+                if d <= JUMP_RESET:
+                    pairs.append((d, i, label))
+        pairs.sort(key=lambda p: (p[0], p[1]))
+        det_label: dict[int, str] = {}
+        used: set[str] = set()
+        for _, i, label in pairs:
+            if i in det_label or label in used:
+                continue
+            det_label[i] = label
+            used.add(label)
+        matched = set(det_label)
+        for i, (frame, _) in enumerate(dets):
+            if i in det_label:
+                continue
+            for label in (frame.handedness, _OTHER.get(frame.handedness)):
+                if label is not None and label not in used:
+                    det_label[i] = label
+                    used.add(label)
+                    break
+        return [
+            (det_label[i], frame, raw, i in matched)
+            for i, (frame, raw) in enumerate(dets)
+            if i in det_label
+        ]
+
     def update(self, frames: list[HandFrame]) -> dict[str, HandState]:
-        out: dict[str, HandState] = {}
+        dets: list[tuple[HandFrame, np.ndarray]] = []
         for frame in frames:
             if not (
                 np.all(np.isfinite(frame.image_landmarks))
@@ -83,23 +126,19 @@ class HandStateBuilder:
                 and np.isfinite(frame.timestamp)
             ):
                 continue
-            label = frame.handedness
-            if label in out:
-                # Duplicate label in one frame: use the other hand's label if free.
-                other = {"Left": "Right", "Right": "Left"}.get(label)
-                if other is None or other in out:
-                    continue
-                label = other
-            tr = self._tracks.setdefault(label, _HandTrack())
+            dets.append((frame, self._raw_palm(frame)))
+
+        out: dict[str, HandState] = {}
+        tracks: dict[str, _HandTrack] = {}
+        for label, frame, raw, matched in self._assign(dets):
+            # Unmatched = new hand or a jump > JUMP_RESET: start a fresh track.
+            tr = self._tracks[label] if matched else _HandTrack(label)
+            tracks[label] = tr
             t = frame.timestamp
-            raw = self._raw_palm(frame)
-            # xy only: depth from 1/size is too noisy to trigger resets.
-            if tr.last_pos is not None and np.linalg.norm(raw[:2] - tr.last_pos[:2]) > JUMP_RESET:
-                tr.reset()
+            tr.last_raw_xy = raw[:2].copy()
             xy = tr.xy(t, raw[:2])
             z = tr.z(t, raw[2:])
             pos = np.concatenate([xy, z])
-            tr.last_pos = pos.copy()
             tr.vel.add(t, pos)
 
             world = np.asarray(frame.world_landmarks, dtype=float)
@@ -114,6 +153,5 @@ class HandStateBuilder:
                 world_landmarks=world,
                 timestamp=t,
             )
-        for name in [k for k in self._tracks if k not in out]:
-            del self._tracks[name]
+        self._tracks = tracks
         return out

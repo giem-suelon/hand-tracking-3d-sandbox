@@ -23,10 +23,20 @@ def run(name: str, cmd: list[str], timeout: int = 600) -> bool:
     except subprocess.TimeoutExpired:
         ok, tail = False, [f"timed out after {timeout}s"]
     print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for line in tail if ok else []:
+        if line.startswith("smoke:"):
+            print(f"      {line}")
     if not ok:
         for line in tail:
             print(f"      {line}")
     return ok
+
+
+def smoke_cmd(recording: Path) -> list[str]:
+    # --rules / --default-calibration: the result must not depend on the
+    # user's local calibration.json or models/gestures.joblib.
+    return [PY, "-m", "handsandbox", "--replay", str(recording), "--smoke", "5",
+            "--rules", "--default-calibration"]
 
 
 def main() -> int:
@@ -39,7 +49,7 @@ def main() -> int:
         results.append(
             run(
                 "replay smoke test",
-                [PY, "-m", "handsandbox", "--replay", str(recordings[-1]), "--smoke", "5"],
+                smoke_cmd(recordings[-1]),
                 timeout=120,
             )
         )

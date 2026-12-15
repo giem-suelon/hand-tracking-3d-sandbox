@@ -158,3 +158,106 @@ def test_detection_failure_clears_hands_and_sets_error(monkeypatch):
         assert tracker.latest_frame() is not None
     finally:
         tracker.stop()
+
+
+class _RecordingCap(_FakeCap):
+    def __init__(self, fail_after=None):
+        self.calls = []
+        self.reads = 0
+        self.fail_after = fail_after
+
+    def set(self, prop, value):
+        self.calls.append((prop, value))
+        return False  # many drivers refuse: must be ignored
+
+    def read(self):
+        self.reads += 1
+        if self.fail_after is not None and self.reads > self.fail_after:
+            time.sleep(0.005)
+            return False, None
+        return super().read()
+
+
+class _NoHands:
+    def detect_for_video(self, image, ms):
+        from types import SimpleNamespace as NS
+
+        return NS(hand_landmarks=[], hand_world_landmarks=[], handedness=[])
+
+    def close(self):
+        pass
+
+
+def test_tracker_requests_small_buffer_and_mjpg(monkeypatch):
+    import cv2
+
+    cap = _RecordingCap()
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: cap)
+    monkeypatch.setattr(HandTracker, "_make_landmarker", lambda self: _NoHands())
+    tracker = HandTracker()
+    tracker.start()
+    try:
+        assert (cv2.CAP_PROP_BUFFERSIZE, 1) in cap.calls
+        assert (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")) in cap.calls
+        deadline = time.time() + 2
+        while time.time() < deadline and tracker.frame_id < 3:
+            time.sleep(0.01)
+        assert tracker.frame_id >= 3  # counts detections, even with no hands
+        assert not tracker.stalled
+    finally:
+        tracker.stop()
+
+
+def test_tracker_flags_stalled_camera(monkeypatch):
+    import cv2
+
+    cap = _RecordingCap(fail_after=3)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: cap)
+    monkeypatch.setattr(HandTracker, "_make_landmarker", lambda self: _NoHands())
+    tracker = HandTracker()
+    tracker.start()
+    try:
+        deadline = time.time() + 3
+        while time.time() < deadline and not tracker.stalled:
+            time.sleep(0.02)
+        assert tracker.stalled and tracker.alive
+    finally:
+        tracker.stop()
+
+
+def test_tracker_timestamps_use_perf_counter(monkeypatch):
+    import cv2
+
+    class OneHand(_FailingLandmarker):
+        def detect_for_video(self, image, ms):
+            self.calls = 0
+            return super().detect_for_video(image, ms)
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: _FakeCap())
+    monkeypatch.setattr(HandTracker, "_make_landmarker", lambda self: OneHand())
+    tracker = HandTracker()
+    tracker.start()
+    try:
+        deadline = time.time() + 2
+        while time.time() < deadline and not tracker.latest():
+            time.sleep(0.01)
+        age = time.perf_counter() - tracker.latest()[0].timestamp
+        assert 0 <= age < 0.5
+    finally:
+        tracker.stop()
+
+
+def test_replay_time_offset_maps_to_perf_counter(tmp_path):
+    path = str(tmp_path / "s.npz")
+    save_session(path, [[_hand(i, "Left", 100.0 + i * 0.05)] for i in range(20)])
+    src = ReplaySource(path, loop=False)
+    src.start()
+    try:
+        deadline = time.time() + 2
+        while time.time() < deadline and src.frame_id < 5:
+            time.sleep(0.005)
+        f = src.latest()[0]
+        age = time.perf_counter() - (f.timestamp + src.time_offset)
+        assert 0 <= age < 0.1
+    finally:
+        src.stop()

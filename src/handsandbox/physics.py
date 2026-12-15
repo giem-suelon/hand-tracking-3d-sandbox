@@ -20,6 +20,21 @@ from handsandbox.types import ObjectInfo
 
 PALM_RADIUS = 0.04
 RESPAWN_Y = -1.0
+GRIP_EASE_SECONDS = 0.1  # a grabbed object eases from its grab offset to the grip over this time
+GRIP_OFFSET_FRACTION = 0.5  # grip offset = (0, -radius * this, 0): held just under the palm
+GHOST_MAX_SECONDS = 1.0  # longest a releasing palm stays non-colliding
+
+
+class _Hold:
+    def __init__(self, hand: str, start: np.ndarray, grip: np.ndarray) -> None:
+        self.hand = hand
+        self.start = start  # offset from the palm at grab time
+        self.grip = grip  # offset the object eases to
+        self.elapsed = 0.0
+
+    def offset(self) -> np.ndarray:
+        k = min(self.elapsed / GRIP_EASE_SECONDS, 1.0)
+        return self.start + (self.grip - self.start) * k
 
 
 class _Body:
@@ -42,7 +57,11 @@ class PhysicsWorld:
         self._next_id = 0
         self._palms: dict[str, tuple[NodePath, BulletRigidBodyNode]] = {}
         self._palm_pos: dict[str, np.ndarray] = {}
-        self._held: dict[int, tuple[str, np.ndarray]] = {}  # obj_id -> (hand, offset)
+        self._held: dict[int, _Hold] = {}
+        # hand -> (released obj_id, seconds): a palm that just let go of an
+        # object it overlaps is taken out of the world until they separate,
+        # so the palm collider does not shove a throw off course.
+        self._ghost: dict[str, tuple[int, float]] = {}
         self._add_table()
 
     # ---- construction -------------------------------------------------
@@ -116,19 +135,23 @@ class PhysicsWorld:
         self._palm_pos[hand] = pos.copy()
 
     def remove_palm(self, hand: str) -> None:
-        for oid in [o for o, (h, _) in self._held.items() if h == hand]:
+        for oid in [o for o, h in self._held.items() if h.hand == hand]:
             self.release(oid, np.zeros(3))
         entry = self._palms.pop(hand, None)
         self._palm_pos.pop(hand, None)
+        ghost = self._ghost.pop(hand, None)
         if entry is not None:
             path, node = entry
-            self.world.removeRigidBody(node)
+            if ghost is None:  # a ghost palm is already out of the world
+                self.world.removeRigidBody(node)
             path.removeNode()
 
     # ---- grabbing -----------------------------------------------------
     def hold(self, hand: str, obj_id: int) -> bool:
-        """Hold obj_id at its current offset from the palm. Returns False if
-        the hand has no palm or obj_id is unknown (nothing is held)."""
+        """Hold obj_id at the palm: its offset from the palm eases from the
+        grab-time offset to the grip offset (0, -radius/2, 0) over
+        GRIP_EASE_SECONDS. Returns False if the hand has no palm or obj_id is
+        unknown (nothing is held)."""
         body = self._bodies.get(obj_id)
         palm = self._palm_pos.get(hand)
         if body is None or palm is None:
@@ -137,12 +160,17 @@ class PhysicsWorld:
         body.node.setLinearVelocity(Vec3(0, 0, 0))
         body.node.setAngularVelocity(Vec3(0, 0, 0))
         body.node.setKinematic(True)
-        self._held[obj_id] = (hand, pos - palm)
+        grip = np.array([0.0, -GRIP_OFFSET_FRACTION * body.radius, 0.0])
+        self._held[obj_id] = _Hold(hand, pos - palm, grip)
         return True
 
     def release(self, obj_id: int, velocity: np.ndarray) -> None:
         body = self._bodies[obj_id]
-        self._held.pop(obj_id, None)
+        h = self._held.pop(obj_id, None)
+        if h is not None and h.hand in self._palms:
+            if h.hand not in self._ghost:
+                self.world.removeRigidBody(self._palms[h.hand][1])
+            self._ghost[h.hand] = (obj_id, 0.0)
         body.node.setKinematic(False)
         body.node.setActive(True)
         v = np.asarray(velocity, dtype=float)
@@ -150,14 +178,38 @@ class PhysicsWorld:
 
     # ---- simulation ---------------------------------------------------
     def step(self, dt: float) -> None:
-        for oid, (hand, offset) in self._held.items():
-            palm = self._palm_pos.get(hand)
-            if palm is not None:
-                self._bodies[oid].np.setPos(*(palm + offset))
+        for oid, h in self._held.items():
+            palm = self._palm_pos.get(h.hand)
+            if palm is None:
+                continue
+            h.elapsed += max(dt, 0.0)
+            body = self._bodies[oid]
+            pos = palm + h.offset()
+            # Over the table a held object never sinks into or below it.
+            r = body.radius
+            if TABLE_X[0] - r <= pos[0] <= TABLE_X[1] + r and TABLE_Z[0] - r <= pos[2] <= TABLE_Z[1] + r:
+                pos[1] = max(pos[1], r)
+            body.np.setPos(*pos)
         self.world.doPhysics(dt, 8, PHYSICS_DT)
+        self._update_ghosts(dt)
         for oid, body in self._bodies.items():
             if body.np.getY() < RESPAWN_Y:
                 self._respawn(oid, body)
+
+    def _update_ghosts(self, dt: float) -> None:
+        for hand, (oid, t) in list(self._ghost.items()):
+            t += max(dt, 0.0)
+            body = self._bodies[oid]
+            palm = self._palm_pos.get(hand)
+            apart = palm is None or float(
+                np.linalg.norm(np.array(body.np.getPos(), dtype=float) - palm)
+            ) > body.radius + PALM_RADIUS
+            if apart or t >= GHOST_MAX_SECONDS or oid in self._held:
+                del self._ghost[hand]
+                if hand in self._palms:
+                    self.world.attachRigidBody(self._palms[hand][1])
+            else:
+                self._ghost[hand] = (oid, t)
 
     def _respawn(self, oid: int, body: _Body) -> None:
         self._held.pop(oid, None)

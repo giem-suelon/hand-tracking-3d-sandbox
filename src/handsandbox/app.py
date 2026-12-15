@@ -1,6 +1,7 @@
 """Application loop: tracker -> hand states -> gestures -> grabs -> physics -> scene.
 
     python -m handsandbox [--replay PATH] [--camera N] [--recalibrate] [--smoke SECONDS]
+                          [--rules] [--default-calibration]
 
 The Ursina window is driven by calling ``app.step()`` ourselves, so the loop,
 its exit code and shutdown stay under our control (no ``sys.exit`` from inside
@@ -17,7 +18,6 @@ import traceback
 import numpy as np
 
 from handsandbox import config
-from handsandbox.config import CALIBRATION_PATH
 from handsandbox.depth import (
     Calibration,
     CalibrationError,
@@ -26,7 +26,7 @@ from handsandbox.depth import (
     palm_size,
     save_calibration,
 )
-from handsandbox.gestures.classifier import TrainedClassifier, load_predictor
+from handsandbox.gestures.classifier import RuleClassifier, TrainedClassifier, load_predictor
 from handsandbox.hand_state import HandStateBuilder
 from handsandbox.interaction import GrabController
 from handsandbox.tracking import HandTracker, ReplaySource
@@ -44,6 +44,7 @@ DEFAULT_CALIBRATION = (220.0, 90.0)  # near_size, far_size in px
 MAX_DT = 0.05  # s; longest step handed to physics after a stall
 HUD_INTERVAL = 0.25  # s between HUD text refreshes
 FLASH_SECONDS = 3.0
+STALLED_MESSAGE = "Camera stopped delivering frames. Check the camera or its cable."
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +122,14 @@ class CalibrationScreen:
 class Sandbox:
     """Owns the pipeline objects and advances them one rendered frame at a time."""
 
-    def __init__(self, source, calibration: Calibration | None, *, can_calibrate: bool):
+    def __init__(
+        self,
+        source,
+        calibration: Calibration | None,
+        *,
+        can_calibrate: bool,
+        use_rules: bool = False,
+    ):
         from handsandbox.physics import PhysicsWorld, default_scene
         from handsandbox.scene import SceneView
 
@@ -130,13 +138,18 @@ class Sandbox:
         self.world = PhysicsWorld()
         default_scene(self.world)
         self.view = SceneView(self.world)
-        self.predictor = load_predictor()
+        self.predictor = RuleClassifier() if use_rules else load_predictor(config.GESTURE_MODEL_PATH)
         self.predictor_name = "trained" if isinstance(self.predictor, TrainedClassifier) else "rules"
         self.grab = GrabController()
         self.calibration = calibration
         self.builder = HandStateBuilder(calibration) if calibration is not None else None
         self.calib_screen: CalibrationScreen | None = None if calibration is not None else CalibrationScreen()
         self.hands: dict[str, HandState] = {}
+        self._preview_hands: dict[str, HandState] = {}  # drawn during calibration
+        self._preview_builder = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION))
+        self._palms: set[str] = set()  # hands with a palm body in the world
+        self.latency_ms = 0.0  # camera-to-screen, smoothed
+        self._pending_capture: float | None = None  # perf_counter capture time awaiting display
         self.quit_requested = False
         self.grabs = 0
         self.releases = 0
@@ -166,6 +179,7 @@ class Sandbox:
 
     def start_calibration(self) -> None:
         self.calib_screen = CalibrationScreen()
+        self._preview_builder = HandStateBuilder(Calibration(*DEFAULT_CALIBRATION))
         self._drop_hands()
 
     # ---- frame ---------------------------------------------------------
@@ -178,19 +192,25 @@ class Sandbox:
         frames = self.source.latest()
 
         if self.calib_screen is not None:
+            if self._is_new(frames):
+                # Show the tracked hand(s) for feedback while calibrating.
+                self._preview_hands = self._preview_builder.update(frames)
+                self._note_capture(frames)
             cal = self.calib_screen.update(frames, dt)
             if cal is not None:
                 self.calibration = cal
                 self.builder = HandStateBuilder(cal)
                 self.calib_screen = None
+                self._preview_hands = {}
                 self._drop_hands()
                 try:
-                    save_calibration(CALIBRATION_PATH, cal)
+                    save_calibration(config.CALIBRATION_PATH, cal)
                     self.flash("Calibration saved.")
                 except OSError as exc:
                     self.flash(f"Could not save calibration ({exc}); using it for this session only.")
         elif self._is_new(frames):
             self._process(frames)
+            self._note_capture(frames)
 
         self.world.step(dt)
         self._render(raw_dt)
@@ -199,9 +219,15 @@ class Sandbox:
         """True when the source published a different detection than last frame.
 
         The renderer runs faster than detection; re-feeding the same frame
-        would count toward HOLD_FRAMES and stall the filters.
+        would count toward HOLD_FRAMES and stall the filters. An empty result
+        has no timestamps, so it is told apart by the source's ``frame_id``:
+        each detection without hands is a new update, which the lost-hand
+        grace period in GrabController counts.
         """
-        key = tuple((f.timestamp, f.handedness) for f in frames)
+        if frames:
+            key: tuple = tuple((f.timestamp, f.handedness) for f in frames)
+        else:
+            key = ("empty", getattr(self.source, "frame_id", None))
         if key == self._last_key:
             return False
         self._last_key = key
@@ -220,12 +246,31 @@ class Sandbox:
             hand.gesture, hand.confidence = label, float(conf)
         self._apply(hands, self.grab.update(hands, self.world.objects()))
 
+    def _note_capture(self, frames: list[HandFrame]) -> None:
+        if frames:
+            offset = float(getattr(self.source, "time_offset", 0.0))
+            self._pending_capture = max(f.timestamp for f in frames) + offset
+
+    def frame_presented(self) -> None:
+        """Call right after the engine drew a frame: samples camera-to-screen
+        latency for the newest detection the first time it reaches the screen."""
+        if self._pending_capture is None:
+            return
+        ms = (time.perf_counter() - self._pending_capture) * 1000.0
+        self._pending_capture = None
+        if not (0.0 <= ms < 10_000.0):  # clock mismatch (e.g. a foreign source)
+            return
+        self.latency_ms = ms if self.latency_ms == 0.0 else 0.9 * self.latency_ms + 0.1 * ms
+
     def _apply(self, hands: dict[str, HandState], events: list) -> None:
         """set_palm for present hands -> apply Grab/Release -> remove_palm for
         vanished ones. Drops are explicit Release events, so this does not rely
-        on remove_palm releasing what a hand still holds."""
+        on remove_palm releasing what a hand still holds. A vanished hand keeps
+        its palm (and its held object) while GrabController still tracks it in
+        the lost-hand grace period."""
         for name, hand in hands.items():
             self.world.set_palm(name, hand.palm_pos)
+            self._palms.add(name)
         for ev in events:
             if isinstance(ev, Grab):
                 if self.world.hold(ev.hand, ev.obj_id):
@@ -233,15 +278,17 @@ class Sandbox:
             elif isinstance(ev, Release):
                 self.world.release(ev.obj_id, np.asarray(ev.velocity, dtype=float))
                 self.releases += 1
-        for name in self.hands:
-            if name not in hands:
+        tracked = self.grab.hands()
+        for name in sorted(self._palms):
+            if name not in hands and name not in tracked:
                 self.world.remove_palm(name)
+                self._palms.discard(name)
         self.hands = hands
 
     def _drop_hands(self) -> None:
         """Release everything held, remove all palms and start a fresh
         GrabController (which also clears the highlight)."""
-        self._apply({}, self.grab.update({}, self.world.objects()))
+        self._apply({}, self.grab.release_all())
         self.grab = GrabController()
 
     def _check_tracker(self) -> None:
@@ -256,8 +303,9 @@ class Sandbox:
     def _render(self, raw_dt: float) -> None:
         view = self.view
         view.sync_objects(self.world)
-        view.draw_hands(self.hands)
-        view.draw_shadows(self.hands, self.world)
+        shown = self._preview_hands if self.calib_screen is not None else self.hands
+        view.draw_hands(shown)
+        view.draw_shadows(shown, self.world)
         view.set_highlight(self.grab.highlighted().values())
 
         if self._flash is not None:
@@ -266,6 +314,8 @@ class Sandbox:
                 self._flash = None
         if self._tracker_error is not None:
             view.show_message(self._tracker_error)
+        elif getattr(self.source, "stalled", False):
+            view.show_message(STALLED_MESSAGE)
         elif self.calib_screen is not None:
             view.show_message(self.calib_screen.message)
         else:
@@ -274,7 +324,12 @@ class Sandbox:
         self._hud_timer -= raw_dt
         if self._hud_timer <= 0:
             self._hud_timer = HUD_INTERVAL
-            view.set_hud(self.fps, float(getattr(self.source, "fps", 0.0)), self.predictor_name)
+            view.set_hud(
+                self.fps,
+                float(getattr(self.source, "fps", 0.0)),
+                self.predictor_name,
+                latency_ms=self.latency_ms,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -291,17 +346,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="SECONDS",
         help="run for SECONDS then exit 0, or 1 if the loop raised",
     )
+    p.add_argument(
+        "--rules",
+        action="store_true",
+        help="use the rule-based gesture classifier, ignoring any trained model",
+    )
+    p.add_argument(
+        "--default-calibration",
+        action="store_true",
+        help=f"ignore calibration.json and use the default {DEFAULT_CALIBRATION} px calibration",
+    )
     return p.parse_args(argv)
+
+
+def choose_calibration(args: argparse.Namespace) -> Calibration | None:
+    """Calibration to start with; None means: run the calibration screen."""
+    replay = args.replay is not None
+    if replay and args.recalibrate:
+        print("Note: --recalibrate is ignored with --replay (calibration needs the webcam).")
+    if args.recalibrate and not (replay or args.smoke is not None):
+        return None
+    if args.default_calibration:
+        return Calibration(*DEFAULT_CALIBRATION)
+    calibration = load_calibration(config.CALIBRATION_PATH)
+    if calibration is None and (replay or args.smoke is not None):
+        calibration = Calibration(*DEFAULT_CALIBRATION)
+    return calibration
 
 
 def run(args: argparse.Namespace) -> int:
     replay = args.replay is not None
-    calibration = load_calibration(CALIBRATION_PATH)
-    if replay or args.smoke is not None:
-        if calibration is None:
-            calibration = Calibration(*DEFAULT_CALIBRATION)
-    elif args.recalibrate:
-        calibration = None
+    calibration = choose_calibration(args)
 
     if not replay and not os.path.exists(config.MODEL_PATH):
         print(MODEL_MESSAGE.format(path=config.MODEL_PATH))
@@ -326,7 +401,7 @@ def run(args: argparse.Namespace) -> int:
         from ursina import Entity, Ursina
 
         app = Ursina(title="Hand Tracking 3D Sandbox", borderless=False, size=(1280, 720))
-        sandbox = Sandbox(source, calibration, can_calibrate=not replay)
+        sandbox = Sandbox(source, calibration, can_calibrate=not replay, use_rules=args.rules)
         keys = Entity()
         keys.input = sandbox.on_key
 
@@ -350,6 +425,7 @@ def run(args: argparse.Namespace) -> int:
                 app.step()
             except SystemExit:  # window closed / application.quit()
                 break
+            sandbox.frame_presented()
             frames += 1
 
         if args.smoke is not None:
@@ -358,6 +434,7 @@ def run(args: argparse.Namespace) -> int:
                 f"smoke: {frames} frames in {elapsed:.1f}s "
                 f"(mean {frames / max(elapsed, 1e-9):.1f} FPS, HUD FPS {sandbox.fps:.1f}, "
                 f"detection {float(getattr(source, 'fps', 0.0)):.1f}, "
+                f"latency_ms={sandbox.latency_ms:.1f}, "
                 f"gestures {sandbox.predictor_name}, grabs {sandbox.grabs}, "
                 f"releases {sandbox.releases}) -> exit {exit_code}"
             )
